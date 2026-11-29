@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noImplicitOverride": true,
+    "customConditions": []
+  },
+  "exclude": ["dist", "test/native/**/*.ts", "bench/bench-native.ts"]
+}

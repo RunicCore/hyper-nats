@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Hyper-NATS: Full-Scope Strict TypeScript NATS &amp; JetStream Client Specification</title>
+<style>
+:root{--bg:#fafafa;--fg:#18181b;--mu:#52525b;--line:#dcdce0;--card:#ffffff;--acc:#2f5aa8;--code:#f1f1f4;
+--s1:#a12020;--s1bg:#fde8e8;--s2:#8a5a10;--s2bg:#fdf4dc;--s3:#2f5aa8;--s3bg:#eef3fe;--s4:#14703a;--s4bg:#e3f6ea}
+@media (prefers-color-scheme: dark){:root{--bg:#121214;--fg:#f4f4f5;--mu:#a1a1aa;--line:#3f3f46;--card:#1c1c20;--acc:#8fb0f0;--code:#26262b;
+--s1:#ff9a9a;--s1bg:#3a1717;--s2:#f0c45a;--s2bg:#33280b;--s3:#8fb0f0;--s3bg:#14233f;--s4:#6ee79a;--s4bg:#12301f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif}
+main{max-width:1040px;margin:0 auto;padding:28px 20px 72px}
+h1{font-size:28px;line-height:1.2;margin:0 0 6px}
+h2{font-size:20px;margin:34px 0 8px;padding-top:10px;border-top:1px solid var(--line)}
+h3{font-size:16px;margin:18px 0 6px}
+p{margin:6px 0}
+ul,ol{padding-left:22px;margin:6px 0}
+li{margin:3px 0}
+code{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.87em;background:var(--code);padding:1px 5px;border-radius:4px}
+pre{background:var(--code);padding:12px 14px;border-radius:6px;overflow-x:auto;font:13px/1.45 ui-monospace,"SF Mono",Menlo,monospace}
+pre code{background:none;padding:0}
+.sub{color:var(--mu);margin:0 0 14px}
+.note{background:var(--card);border-left:4px solid var(--acc);padding:8px 12px;margin:12px 0;border-radius:0 6px 6px 0}
+.warn{background:var(--s2bg);border-left:4px solid var(--s2);padding:8px 12px;margin:12px 0;border-radius:0 6px 6px 0}
+.tag{display:inline-block;font-size:12px;font-weight:600;border-radius:999px;padding:1px 9px;margin-right:6px;vertical-align:1px}
+.s1{background:var(--s1bg);color:var(--s1)}
+.s2{background:var(--s2bg);color:var(--s2)}
+.s3{background:var(--s3bg);color:var(--s3)}
+.s4{background:var(--s4bg);color:var(--s4)}
+.fig{margin:16px 0;text-align:center}
+.fig svg{max-width:100%;height:auto}
+.cap{font-size:13px;color:var(--mu);margin-top:4px}
+table{border-collapse:collapse;width:100%;margin:10px 0;font-size:14px;background:var(--card)}
+th,td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+th{background:var(--code);font-weight:600}
+nav.toc{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:14px 0 22px;font-size:14px}
+nav.toc ol{margin:4px 0;columns:2;column-gap:28px}
+nav.toc a{color:var(--acc);text-decoration:none}
+nav.toc a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<main>
+
+<h1>Hyper-NATS: Full-Scope Strict TypeScript NATS &amp; JetStream Client Specification</h1>
+<p class="sub">Design specification (Rev 3 — Post-Hyper-PG Production Lessons). Repository: <code>~/Projects/hyper-nats</code>. Zero runtime npm dependencies in Node.js (<code>dist/</code> standalone build across all 5 core/JetStream/KV/Obj/Services entrypoints + optional <code>@hyperts/*</code> peer subpaths). All <code>@hyperts/sys/tls</code> and <code>@hyperts/sys/crypto</code> prerequisites are landed on <code>~/Projects/hyperts</code> <code>main</code>.</p>
+
+<nav class="toc">
+  <b>Contents</b>
+  <ol>
+    <li><a href="#overview">1. Overview, Goals &amp; Hard Constraints</a></li>
+    <li><a href="#package-layout">2. Package Layout &amp; Zero-Cost Subpaths</a></li>
+    <li><a href="#shared-prereqs">3. Shared <code>~/Projects/hyperts</code> Prerequisites &amp; Gates</a></li>
+    <li><a href="#protocol">4. NATS Wire Protocol, Headers &amp; Scanners</a></li>
+    <li><a href="#auth-tls">5. TLS (STARTTLS &amp; TLS-First) &amp; NKeys / JWT Auth</a></li>
+    <li><a href="#connection">6. Connection Pool, Reconnect, Ping/Pong &amp; Drain</a></li>
+    <li><a href="#pubsub-req">7. Core Pub/Sub, Queue Groups &amp; Request-Reply</a></li>
+    <li><a href="#jetstream">8. JetStream Simplified Client (ADR-37, ADR-17, ADR-43, ADR-50)</a></li>
+    <li><a href="#kv-obj">9. Key-Value (ADR-8) &amp; Object Store (ADR-20)</a></li>
+    <li><a href="#services">10. NATS Services / Micro API (ADR-32)</a></li>
+    <li><a href="#errors">11. Structured Error Hierarchy &amp; Codes</a></li>
+    <li><a href="#hyperts-subpaths">12. HyperTS Subpaths: Realms, DI &amp; Schema</a></li>
+    <li><a href="#conformance">13. Official ADR Conformance, Docker Topologies &amp; Benchmarks</a></li>
+    <li><a href="#stages">14. Staged Delivery &amp; Verification Gates</a></li>
+  </ol>
+</nav>
+
+<section id="overview">
+<h2>1. Overview, Goals &amp; Hard Constraints</h2>
+<p><code>hyper-nats</code> is a private, full-featured NATS 2.11+ client written in pure strict TypeScript for HyperTS native binaries and Node.js 24+. It covers Core NATS, NKeys/JWT Ed25519 authentication, JetStream Simplified Client (ADR-37), Ordered Consumers (ADR-17), Direct Get (ADR-21), Per-Message TTL (ADR-43), Atomic Batch Publish (ADR-50), Key-Value (ADR-8), Object Store (ADR-20), and Services (ADR-32) — with zero C library wrappers (no <code>nats.c</code>) and zero third-party runtime npm dependencies.</p>
+
+<div class="note">
+<b>Hard constraints (verified against HyperTS compiler &amp; runtime).</b>
+<ul>
+  <li><b>Strict mode only (<code>F-1560</code>):</b> Compiles under HyperTS <code>strict</code> mode with zero <code>//! level: checked</code> exceptions, zero <code>any</code>, zero <code>as T</code> casts, zero <code>enum</code>, zero <code>namespace</code>, zero <code>Proxy</code>, zero decorators under <code>cli.ts</code>, and zero non-null assertions (<code>!</code>). Dual <code>tsc</code> (<code>tsconfig.json</code> native + <code>tsconfig.node.json</code> Node) gates every change.</li>
+  <li><b>Zero module-level heap state in core (<code>threads:module-state-realm</code>):</b> Core modules hold zero module-level <code>let</code> bindings and zero module-level heap constants (<code>Uint8Array</code>, <code>Map</code>, <code>Set</code>, object/array literals). Parsers, NUID generators, timers, and lookup tables are instance-owned or scalar-computed.</li>
+  <li><b>HyperTS strict-mode &amp; runtime contracts (verified on <code>hyper-pg</code>):</b>
+    <ul>
+      <li><code>new TextDecoder()</code> takes 0 arguments and <code>decode(bytes)</code> takes 1 complete UTF-8 slice; export <code>type Utf8Decoder = InstanceType&lt;typeof TextDecoder&gt;</code> under <code>@types/node</code> without DOM lib.</li>
+      <li>Always pass 3-arg <code>socket.write(chunk, undefined, cb)</code> and <code>socket.end(undefined, undefined, cb)</code> for <code>@hyperts/sys/stream</code> compatibility; timing uses <code>performance.now()</code> (not <code>process.hrtime</code>).</li>
+      <li><code>Error</code> subclasses passing <code>ErrorOptions</code> to <code>super()</code> initialize all <code>readonly</code> fields explicitly without declaring an uninitialized <code>cause</code> field; construct custom error subclasses via non-generic helper factories when throwing inside generic methods.</li>
+      <li><code>Uint8Array.prototype.copyWithin</code> is refused &rarr; guarded forward copy loop; <code>Number.NaN</code> / <code>Number.POSITIVE_INFINITY</code> / <code>Number.NEGATIVE_INFINITY</code> refused &rarr; global <code>NaN</code> / <code>Infinity</code> / <code>-Infinity</code>.</li>
+      <li>Never name a local variable <code>self</code> inside a class method (collides with HyperTS C <code>self_</code>); use <code>owner</code> / <code>conn</code> / <code>client</code>.</li>
+      <li>Object-literal <code>get prop()</code> accessors are refused (<code>syntax:object-member:GetAccessor</code>) &rarr; use a <code>class</code>. Generic <code>async</code> wrapper methods hit <code>crossing:untyped-value</code> &rarr; use non-generic acquire/release guards or concrete-typed helpers.</li>
+      <li>Hand-rolled <code>AsyncIterableIterator</code> classes hit <code>crossing:record-&gt;library-object:AsyncIterableIterator</code> and <code>iter.return()</code> hits <code>builtin:AsyncIterator.return</code> &rarr; use <code>async function*</code> generators for subscriptions, JetStream <code>consume()</code>, KV <code>watch()</code>, and Object Store streams.</li>
+      <li>Union method receivers hit <code>call:method-receiver:union</code> &rarr; branch with <code>instanceof</code>.</li>
+    </ul>
+  </li>
+  <li><b>Runtime JSON validation (Node &amp; native parity <code>F-22</code>):</b> Server <code>INFO</code> and JetStream <code>$JS.API.*</code> JSON replies are parsed through strict pure-TS runtime validators (never unchecked <code>cast&lt;T&gt;</code> alone, which is an unchecked identity under Node).</li>
+  <li><b>No regexes for structured syntax:</b> Wire lines, <code>NATS/1.0</code> headers, subjects, queue groups, KV keys, service names, server URLs, and <code>.creds</code> blocks use character scanners.</li>
+  <li><b>Zero runtime dependencies &amp; publishability (<code>F-262</code>):</b> Core NATS, JetStream, KV, Object Store, and Services all build into standalone <code>dist/</code> ESM JS + <code>.d.ts</code> with zero <code>@hyperts/*</code> packages installed; <code>./realms</code>, <code>./di</code>, and <code>./schema</code> use optional <code>peerDependencies</code>. Conditional <code>"imports"</code> map <code>"default"</code> to 1-line <code>./src/sys/node-*.js</code> + <code>.d.ts</code> shims (never direct <code>"node:*"</code> or <code>.ts</code> inside <code>node_modules/</code>).</li>
+</ul>
+</div>
+
+<h3>Why pure strict TS instead of wrapping <code>nats.c</code></h3>
+<table>
+  <thead><tr><th>Dimension</th><th>Pure strict TS on <code>@hyperts/sys</code></th><th>C wrapper around <code>nats.c</code></th></tr></thead>
+  <tbody>
+    <tr><td>Event loop &amp; realms</td><td>Runs directly on <code>ht_loop.h</code> edge-triggered poller + <code>cork()</code>/<code>uncork()</code> <code>_writev</code>; zero background pthread impedance</td><td><code>nats.c</code> spawns internal pthreads &amp; locks per connection that conflict with HyperTS realm isolation</td></tr>
+    <tr><td>Cross-target builds (<code>F-25</code>)</td><td>Zero vendor C libraries; pure-TS RFC 8032 Ed25519 works identically on OpenSSL 3 and mbedTLS</td><td>Must cross-compile <code>nats.c</code> + OpenSSL + Ed25519 per OS/arch</td></tr>
+    <tr><td>Binary size (<code>F-262</code>)</td><td>Separate subpaths + whole-program reachability emit only used features</td><td>Links full C client + JetStream stack regardless of use</td></tr>
+    <tr><td>Node parity (<code>F-22</code>)</td><td>Identical TS source runs on Node 24 and HyperTS native for exact oracle testing</td><td>Requires separate JS client under Node</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section id="package-layout">
+<h2>2. Package Layout, Zero-Cost Subpaths &amp; Runtime Compatibility</h2>
+<p><code>hyper-nats</code> lives in <code>~/Projects/hyper-nats</code> as a zero-dependency ESM package shipping both strict TypeScript sources (for HyperTS <code>"native"</code>) and compiled <code>dist/</code> ESM JS + <code>.d.ts</code> across all 5 standalone entrypoints (for published Node.js consumers). Dependencies point strictly downward in a DAG.</p>
+
+<pre><code>// package.json (key sections — zero runtime dependencies)
+{
+  "name": "hyper-nats",
+  "type": "module",
+  "files": ["dist", "src", "README.md", "API.md"],
+  "exports": {
+    ".":           { "native": "./src/index.ts",           "types": "./dist/index.d.ts",           "default": "./dist/index.js" },
+    "./jetstream": { "native": "./src/jetstream/index.ts", "types": "./dist/jetstream/index.d.ts", "default": "./dist/jetstream/index.js" },
+    "./kv":        { "native": "./src/kv/index.ts",        "types": "./dist/kv/index.d.ts",        "default": "./dist/kv/index.js" },
+    "./obj":       { "native": "./src/obj/index.ts",       "types": "./dist/obj/index.d.ts",       "default": "./dist/obj/index.js" },
+    "./services":  { "native": "./src/services/index.ts",  "types": "./dist/services/index.d.ts",  "default": "./dist/services/index.js" },
+    "./realms":    { "native": "./src/realms.ts",          "default": "./src/realms.ts" },
+    "./di":        { "native": "./src/di.ts",              "default": "./src/di.ts" },
+    "./schema":    { "native": "./src/schema.ts",          "default": "./src/schema.ts" }
+  },
+  "imports": {
+    "#net":    { "native": "@hyperts/sys/net",    "default": "./src/sys/node-net.js" },
+    "#tls":    { "native": "@hyperts/sys/tls",    "default": "./src/sys/node-tls.js" },
+    "#crypto": { "native": "@hyperts/sys/crypto", "default": "./src/sys/node-crypto.js" },
+    "#buffer": { "native": "@hyperts/sys/buffer", "default": "./src/sys/node-buffer.js" }
+  },
+  "peerDependencies": {
+    "@hyperts/di": "&gt;=0.0.0", "@hyperts/schema": "&gt;=0.0.0",
+    "@hyperts/sys": "&gt;=0.0.0", "@hyperts/threads": "&gt;=0.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@hyperts/di": { "optional": true }, "@hyperts/schema": { "optional": true },
+    "@hyperts/sys": { "optional": true }, "@hyperts/threads": { "optional": true }
+  }
+}</code></pre>
+
+<table>
+  <thead><tr><th>Entrypoint / Feature</th><th>Plain Node.js (no <code>@hyperts/*</code>)</th><th>HyperTS Native</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><code>hyper-nats</code>, <code>hyper-nats/jetstream</code>, <code>hyper-nats/kv</code>, <code>hyper-nats/obj</code>, <code>hyper-nats/services</code></td><td><b>Yes</b></td><td><b>Yes</b></td><td>Zero runtime dependencies; <code>npm run build</code> emits all 5 entrypoints to <code>dist/</code> without any <code>@hyperts/*</code> package.</td></tr>
+    <tr><td><code>hyper-nats/realms</code> (<code>NatsRealmHandle</code>)</td><td><b>HyperTS only</b></td><td><b>Yes</b></td><td>Requires <code>@hyperts/threads</code> (multi-realm worker threads). Plain Node apps use <code>NatsConnection</code> directly.</td></tr>
+    <tr><td><code>hyper-nats/di</code> (<code>NatsModule</code>, <code>NATS_CONNECTION</code>)</td><td>Requires <code>@hyperts/di</code></td><td><b>Yes</b></td><td>Optional peer dependency <code>@hyperts/di</code>.</td></tr>
+    <tr><td><code>hyper-nats/schema</code> (<code>typedSubject</code>, <code>typedRequest</code>, <code>typedKv</code>)</td><td>Requires <code>@hyperts/schema</code> + explicit <code>plan</code></td><td><b>Yes</b> (auto <code>plan</code>)</td><td>Omitting trailing <code>plan</code> relies on the HyperTS compiler; plain Node callers must pass an explicit <code>PlanOf&lt;T&gt;</code>.</td></tr>
+    <tr><td>Native binary (<code>hyperts build</code>)</td><td><b>HyperTS only</b></td><td><b>Yes</b></td><td>Requires <code>@hyperts/compiler</code> + <code>@hyperts/sys</code>.</td></tr>
+  </tbody>
+</table>
+
+<div class="fig">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 416" width="980" height="416" role="img" aria-label="Hyper-NATS module dependency DAG and zero-cost subpaths">
+  <title>Hyper-NATS Module Dependency DAG</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;font-size:12px;fill:#18181b}
+    .h{font-weight:700;font-size:13px}
+    .s{font-size:11px;fill:#52525b}
+    .core{fill:#ffffff;stroke:#8aa0b4;stroke-width:1.4}
+    .subp{fill:#eef3fe;stroke:#2f5aa8;stroke-width:1.4}
+    .js{fill:#fdf4dc;stroke:#8a5a10;stroke-width:1.4}
+    .sys{fill:#e3f6ea;stroke:#14703a;stroke-width:1.4}
+    .ar{fill:none;stroke:#71717a;stroke-width:1.4}
+    @media (prefers-color-scheme: dark){
+      text{fill:#f4f4f5}.s{fill:#a1a1aa}
+      .core{fill:#1c1c20;stroke:#52525b}
+      .subp{fill:#14233f;stroke:#8fb0f0}
+      .js{fill:#33280b;stroke:#f0c45a}
+      .sys{fill:#12301f;stroke:#6ee79a}
+      .ar{stroke:#a1a1aa}
+    }
+  </style>
+  <defs><marker id="nt1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1L9 5L1 9z" fill="#71717a"/></marker></defs>
+
+  <rect class="subp" x="20" y="14" width="295" height="52" rx="7"/>
+  <text x="167" y="34" text-anchor="middle" class="h">./realms (@hyperts/threads)</text>
+  <text x="167" y="51" text-anchor="middle" class="s">NatsRealmHandle · Shared&lt;RealmNatsConfig&gt; · drain</text>
+
+  <rect class="subp" x="342" y="14" width="295" height="52" rx="7"/>
+  <text x="489" y="34" text-anchor="middle" class="h">./di (@hyperts/di)</text>
+  <text x="489" y="51" text-anchor="middle" class="s">NatsModule.forRoot/forRootAsync · Lifecycle</text>
+
+  <rect class="subp" x="664" y="14" width="296" height="52" rx="7"/>
+  <text x="812" y="34" text-anchor="middle" class="h">./schema (@hyperts/schema)</text>
+  <text x="812" y="51" text-anchor="middle" class="s">typedSubject · typedRequest · typedKv</text>
+
+  <rect class="js" x="20" y="98" width="295" height="58" rx="7"/>
+  <text x="167" y="119" text-anchor="middle" class="h">./kv (ADR-8 Key-Value)</text>
+  <text x="167" y="137" text-anchor="middle" class="s">CAS create/update · DirectGet · watch (ADR-17) · TTL</text>
+
+  <rect class="js" x="342" y="98" width="295" height="58" rx="7"/>
+  <text x="489" y="119" text-anchor="middle" class="h">./obj (ADR-20 Object Store)</text>
+  <text x="489" y="137" text-anchor="middle" class="s">streaming chunks · SHA-256 verify · rollup purge · links</text>
+
+  <rect class="core" x="664" y="98" width="296" height="58" rx="7"/>
+  <text x="812" y="119" text-anchor="middle" class="h">./services (ADR-32 Micro)</text>
+  <text x="812" y="137" text-anchor="middle" class="s">$SRV.PING/INFO/STATS · nested groups · perf.now</text>
+
+  <rect class="js" x="20" y="186" width="560" height="54" rx="7"/>
+  <text x="300" y="207" text-anchor="middle" class="h">./jetstream (ADR-37 Simplified · ADR-17 Ordered · ADR-43 TTL · ADR-50 Batch)</text>
+  <text x="300" y="225" text-anchor="middle" class="s">publish / publishAsync · batch · jsm · DirectGet · per-pull consume/fetch/next · 9/11-tok ACK</text>
+
+  <rect class="core" x="608" y="186" width="352" height="54" rx="7"/>
+  <text x="784" y="207" text-anchor="middle" class="h">Core NatsConnection (.)</text>
+  <text x="784" y="225" text-anchor="middle" class="s">pub · sub / subCallback · queue · muxed request/requestMany · drain</text>
+
+  <rect class="core" x="20" y="268" width="460" height="52" rx="7"/>
+  <text x="250" y="288" text-anchor="middle" class="h">connection/ (ADR-40 Pool, Reconnect, Ping/Pong)</text>
+  <text x="250" y="305" text-anchor="middle" class="s">connect_urls discovery · STARTTLS / tls_first · try/finally cork/uncork</text>
+
+  <rect class="core" x="500" y="268" width="460" height="52" rx="7"/>
+  <text x="730" y="288" text-anchor="middle" class="h">auth/ (NKeys, Pure-TS RFC 8032 Ed25519, JWT/.creds)</text>
+  <text x="730" y="305" text-anchor="middle" class="s">Base32 + CRC16 seed decode · 5/6-dash .creds · dynamic JWT reload</text>
+
+  <rect class="core" x="20" y="334" width="600" height="36" rx="7"/>
+  <text x="320" y="356" text-anchor="middle" class="h">protocol/ (O(n) Wire Parser, Case-Insensitive NATS/1.0 Headers, Unified Scanner, NUID)</text>
+
+  <rect class="core" x="640" y="334" width="320" height="36" rx="7"/>
+  <text x="800" y="356" text-anchor="middle" class="h">errors.ts &amp; config.ts (numeric codes)</text>
+
+  <rect class="sys" x="20" y="380" width="940" height="28" rx="7"/>
+  <text x="490" y="398" text-anchor="middle" class="h">Conditional Imports: #net · #tls · #crypto · #buffer  (&quot;native&quot; → @hyperts/sys/* | &quot;default&quot; → node:*)</text>
+
+  <!-- True DAG edges -->
+  <path class="ar" d="M167 66 L167 78 L720 78 L720 186" marker-end="url(#nt1)"/>
+  <path class="ar" d="M489 66 L489 78 L750 78 L750 186" marker-end="url(#nt1)"/>
+  <path class="ar" d="M770 66 L260 98" marker-end="url(#nt1)"/>
+  <path class="ar" d="M850 66 L965 66 L965 213 L960 213" marker-end="url(#nt1)"/>
+  <path class="ar" d="M167 156 L220 186" marker-end="url(#nt1)"/>
+  <path class="ar" d="M489 156 L400 186" marker-end="url(#nt1)"/>
+  <path class="ar" d="M812 156 L812 186" marker-end="url(#nt1)"/>
+  <path class="ar" d="M580 213 L608 213" marker-end="url(#nt1)"/>
+  <path class="ar" d="M740 240 L340 268" marker-end="url(#nt1)"/>
+  <path class="ar" d="M820 240 L760 268" marker-end="url(#nt1)"/>
+  <path class="ar" d="M250 320 L250 334" marker-end="url(#nt1)"/>
+  <path class="ar" d="M730 320 L730 334" marker-end="url(#nt1)"/>
+</svg>
+<div class="cap">Figure 1. Exact one-way module DAG: <code>./realms</code> and <code>./di</code> depend on Core (<code>.</code>); <code>./schema</code> depends on Core and <code>./kv</code>; <code>./services</code> depends on Core; <code>./kv</code> and <code>./obj</code> depend on <code>./jetstream</code>, which depends on Core.</div>
+</div>
+</section>
+
+<section id="shared-prereqs">
+<h2>3. Shared <code>~/Projects/hyperts</code> Prerequisites Status (Landed)</h2>
+<p><b>Status (verified during <code>hyper-pg</code>):</b> All runtime <code>@hyperts/sys</code> prerequisites are <b>already landed on <code>~/Projects/hyperts</code> <code>main</code></b> — nothing blocks Stages 1&ndash;5:</p>
+<table>
+  <thead><tr><th>Prerequisite in <code>~/Projects/hyperts</code></th><th>Status on <code>hyperts</code> <code>main</code></th><th>Used In</th></tr></thead>
+  <tbody>
+    <tr><td><code>@hyperts/sys/crypto</code>: <code>randomBytes(size)</code> &amp; <code>createHash</code></td><td><b>Landed</b></td><td>Stage 1 (NUID prefix, SHA-256)</td></tr>
+    <tr><td><code>@hyperts/sys/tls</code>: STARTTLS <code>socket</code>, <code>cert</code>/<code>key</code> mTLS (recoverable errors), <code>rejectUnauthorized</code>, <code>checkServerIdentity</code>, <code>ALPNProtocols</code>, forwarded TCP options</td><td><b>Landed</b></td><td>Stage 2 (STARTTLS, <code>tls_first</code>, mTLS)</td></tr>
+    <tr><td><code>@hyperts/sys</code> multi-realm socket safety &amp; <code>NatsRealmHandle</code></td><td><b>Landed</b> (note: <code>computeRefusals</code> inside <code>serve({ realms: 4 })</code> currently restricts indirect callback calls in callees reached from a <code>serve()</code> handler; <code>NatsRealmHandle</code> compiles with zero <code>threads:module-state-realm</code> refusals and cleanly supports <code>realmLocal</code> + <code>Symbol.asyncDispose</code>)</td><td>Stage 5 (<code>./realms</code>)</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section id="protocol">
+<h2>4. NATS Wire Protocol, Headers &amp; Unified Scanners</h2>
+<p>NATS uses a compact ASCII control-line protocol with length-prefixed binary payloads:</p>
+<ul>
+  <li><b>Client &rarr; Server:</b> <code>CONNECT {json}\r\n</code>, <code>PUB &lt;subj&gt; [reply] &lt;len&gt;\r\n&lt;bytes&gt;\r\n</code>, <code>HPUB &lt;subj&gt; [reply] &lt;hdrLen&gt; &lt;totalLen&gt;\r\n&lt;headers&gt;&lt;bytes&gt;\r\n</code>, <code>SUB &lt;subj&gt; [queue] &lt;sid&gt;\r\n</code>, <code>UNSUB &lt;sid&gt; [maxMsgs]\r\n</code>, <code>PING\r\n</code>, <code>PONG\r\n</code>.</li>
+  <li><b>Server &rarr; Client:</b> <code>INFO {json}\r\n</code>, <code>MSG &lt;subj&gt; &lt;sid&gt; [reply] &lt;len&gt;\r\n&lt;bytes&gt;\r\n</code>, <code>HMSG &lt;subj&gt; &lt;sid&gt; [reply] &lt;hdrLen&gt; &lt;totalLen&gt;\r\n&lt;headers&gt;&lt;bytes&gt;\r\n</code>, <code>PING\r\n</code>, <code>PONG\r\n</code>, <code>+OK\r\n</code>, <code>-ERR '&lt;msg&gt;'\r\n</code>.</li>
+  <li><b>Strict O(n) streaming parser (<code>NatsParser</code>):</b>
+    <ul>
+      <li>Explicit state machine (<code>OP_LINE | PAYLOAD | TRAILING_CRLF</code>) over an instance-owned read buffer.</li>
+      <li>Enforces <code>MAX_CONTROL_LINE = 65_536</code> bytes while scanning <code>OP_LINE</code> for <code>\r\n</code> (prevents OOM on malformed streams without CRLF).</li>
+      <li>Updates <code>maxPayloadCap</code> dynamically from <code>info.max_payload</code> (plus header slack) and checks <code>totalLen &gt;= hdrLen &gt;= 0</code> and <code>totalLen &lt;= maxPayloadCap</code> before allocating.</li>
+      <li>Compacts/shrinks buffers <code>&gt; 65536</code> bytes whenever drained or when unread tail <code>writePos - readPos &lt;= 16384</code>.</li>
+    </ul>
+  </li>
+  <li><b>Day-1 Hot-Path Architecture (zero-copy in-place parsing + synchronous dispatch, learned from <code>hyper-pg</code>):</b>
+    <ul>
+      <li><b>Synchronous dispatch inside <code>onSocketData</code>:</b> Parse and dispatch all complete <code>MSG</code>/<code>HMSG</code>/<code>PING</code>/<code>PONG</code>/<code>+OK</code>/<code>-ERR</code> frames from an incoming TCP chunk synchronously in a tight loop inside <code>onSocketData</code> (zero per-message <code>Promise</code> microtask overhead on fanout/request-reply traffic).</li>
+      <li><b>Zero-copy in-place control lines &amp; headers:</b> Parse ASCII op lines, subject/sid/reply tokens, integer lengths, and <code>NATS/1.0</code> headers directly from <code>(buf, offset, len)</code> via <code>buf[pos]</code> / <code>buf.subarray()</code> without calling <code>buf.slice()</code> per token/header (avoiding HyperTS C <code>ht_instanceof(..., Buffer)</code> + open-class dispatch). Allocate an owned <code>buf.slice(payloadStart, payloadEnd)</code> <b>only</b> for delivered <code>Msg.data</code> bytes (with zero-length payloads sharing an empty <code>new Uint8Array(0)</code>).</li>
+      <li><b>Strict framing-vs-application error separation:</b> Wire framing errors (missing trailing <code>\r\n</code>, bad op line, exceeding <code>MAX_CONTROL_LINE</code> or <code>maxPayloadCap</code>, invalid <code>hdrLen &gt; totalLen</code>) MUST trigger fatal protocol error + socket teardown/reconnect — never swallowed by user callback or schema decode exceptions.</li>
+      <li><b>Race-free <code>close()</code> / <code>drain()</code> &amp; <code>AbortSignal</code> cleanup:</b> Set <code>closing</code>/<code>draining</code> flags synchronously with idempotent close/drain promises before awaiting in-flight flushes so new publishes/requests cannot race teardown. Race <code>AbortSignal</code> against pending async iterators with <code>{ once: true }</code> listeners cleaned up in <code>finally</code>.</li>
+    </ul>
+  </li>
+  <li><b>UTF-8 byte lengths &amp; owned write chunks:</b> All <code>PUB</code>/<code>HPUB</code> lengths and <code>info.max_payload</code> checks measure encoded <b>UTF-8 byte lengths</b> (with <code>HPUB</code> checking <code>hdrBytes + payloadBytes &lt;= info.max_payload</code>). Same-tick frames flush into owned <code>Uint8Array</code> chunks (copying caller payloads) using <code>try { socket.cork(); socket.write(chunk, undefined, cb); } finally { socket.uncork(); }</code> (3-arg <code>write</code> matching <code>@hyperts/sys/stream.ts:2024-2031</code>).</li>
+  <li><b><code>NATS/1.0</code> Headers (<code>MsgHeaders</code>):</b>
+    <ul>
+      <li><b>Case-insensitive lookup with case-preserving spelling</b> (e.g. <code>headers.get('nats-msg-id')</code> finds <code>'Nats-Msg-Id'</code>, serialized with original casing).</li>
+      <li>Status line <code>NATS/1.0 &lt;code&gt; [description]\r\n</code> parses into <code>status?: number</code> and <code>description?: string</code>, supporting combined status + header lines terminated by <code>\r\n\r\n</code> (or <code>NATS/1.0 503\r\n\r\n</code> with no extra headers).</li>
+      <li>Key/value scanner rejects <code>\r</code>, <code>\n</code>, and invalid header key characters (<code>:</code>, whitespace, non-ASCII).</li>
+    </ul>
+  </li>
+  <li><b>Unified identifier/subject scanner (Barrier 2, no regexes):</b> One shared character scanner parameterized by kind:
+    <ul>
+      <li><code>'publish'</code> (also used for <code>opts.reply</code>): non-empty ASCII tokens separated by <code>'.'</code>, no whitespace, no <code>'*'</code> or <code>'&gt;'</code>.</li>
+      <li><code>'subscribe'</code>: allows <code>'*'</code> as a full token and <code>'&gt;'</code> only as the final full token.</li>
+      <li><code>'queue'</code>: any non-empty printable ASCII <code>0x21..0x7e</code> with no whitespace (NATS allows arbitrary non-whitespace queue names).</li>
+      <li><code>'kv-key'</code> / <code>'kv-filter'</code> / <code>'service-name'</code>: enforces exact ADR-8 and ADR-32 character grammars.</li>
+    </ul>
+  </li>
+  <li><b>Instance-owned NUID generator:</b> 12-byte base62 crypto prefix via <code>#crypto</code> <code>randomBytes(12)</code> + 10-byte base62 sequential counter.</li>
+</ul>
+</section>
+
+<section id="auth-tls">
+<h2>5. TLS (STARTTLS &amp; TLS-First) &amp; NKeys / JWT Auth</h2>
+
+<div class="fig">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 250" width="980" height="250" role="img" aria-label="NATS Connection Handshake (STARTTLS vs TLS-First), Auth, Ping/Pong, and Reconnect Flow">
+  <title>NATS Handshake, TLS &amp; Reconnect Flow</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;font-size:12px;fill:#18181b}
+    .h{font-weight:700;font-size:13px}
+    .s{font-size:11px;fill:#52525b}
+    .st{fill:#ffffff;stroke:#8aa0b4;stroke-width:1.4}
+    .tls{fill:#eef3fe;stroke:#2f5aa8;stroke-width:1.4}
+    .ok{fill:#e3f6ea;stroke:#14703a;stroke-width:1.4}
+    .warn{fill:#fdf4dc;stroke:#8a5a10;stroke-width:1.4}
+    .ar{fill:none;stroke:#71717a;stroke-width:1.4}
+    @media (prefers-color-scheme: dark){
+      text{fill:#f4f4f5}.s{fill:#a1a1aa}
+      .st{fill:#1c1c20;stroke:#52525b}
+      .tls{fill:#14233f;stroke:#8fb0f0}
+      .ok{fill:#12301f;stroke:#6ee79a}
+      .warn{fill:#33280b;stroke:#f0c45a}
+      .ar{stroke:#a1a1aa}
+    }
+  </style>
+  <defs><marker id="nt2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1L9 5L1 9z" fill="#71717a"/></marker></defs>
+
+  <rect class="st" x="16" y="18" width="188" height="58" rx="7"/>
+  <text x="110" y="39" text-anchor="middle" class="h">Auto / STARTTLS</text>
+  <text x="110" y="57" text-anchor="middle" class="s">TCP → INFO → detach → tls.connect</text>
+
+  <rect class="tls" x="16" y="92" width="188" height="58" rx="7"/>
+  <text x="110" y="113" text-anchor="middle" class="h">TLS-First (ADR-40)</text>
+  <text x="110" y="131" text-anchor="middle" class="s">tls.connect(host,port) → read INFO</text>
+
+  <rect class="warn" x="242" y="48" width="234" height="72" rx="7"/>
+  <text x="359" y="70" text-anchor="middle" class="h">Auth &amp; CONNECT + PING</text>
+  <text x="359" y="88" text-anchor="middle" class="s">Ed25519 sign(info.nonce) / JWT / token</text>
+  <text x="359" y="104" text-anchor="middle" class="s">headers:true · no_responders:true · protocol:1</text>
+
+  <rect class="ok" x="514" y="48" width="206" height="72" rx="7"/>
+  <text x="617" y="70" text-anchor="middle" class="h">Connected</text>
+  <text x="617" y="88" text-anchor="middle" class="s">PONG → replay SUB/UNSUB</text>
+  <text x="617" y="104" text-anchor="middle" class="s">→ flush reconnectBuf → ping</text>
+
+  <rect class="warn" x="758" y="48" width="206" height="72" rx="7"/>
+  <text x="861" y="70" text-anchor="middle" class="h">Reconnect / Failover</text>
+  <text x="861" y="88" text-anchor="middle" class="s">rotate shuffled server pool</text>
+  <text x="861" y="104" text-anchor="middle" class="s">(seeds + INFO connect_urls)</text>
+
+  <path class="ar" d="M204 47 L242 72" marker-end="url(#nt2)"/>
+  <path class="ar" d="M204 121 L242 96" marker-end="url(#nt2)"/>
+  <path class="ar" d="M476 84 L514 84" marker-end="url(#nt2)"/>
+  <path class="ar" d="M720 84 L758 84" marker-end="url(#nt2)"/>
+  <path class="ar" d="M861 120 L861 166 L359 166 L359 120" marker-end="url(#nt2)"/>
+  <text x="610" y="160" text-anchor="middle" class="s">backoff + jitter · re-invoke dynamic JWT/creds callback on each attempt</text>
+
+  <rect class="st" x="16" y="186" width="948" height="48" rx="7"/>
+  <text x="490" y="206" text-anchor="middle" class="h">Graceful Drain &amp; Async Updates</text>
+  <text x="490" y="224" text-anchor="middle" class="s">drain(): UNSUB all → flush → drain handlers (publish/ack still allowed!) → final flush → close  |  INFO ldm triggers proactive failover</text>
+</svg>
+<div class="cap">Figure 2. NATS STARTTLS vs. <code>tls_first</code> handshake, Ed25519 NKey/JWT auth, ordered reconnect replay, and reply-safe graceful drain.</div>
+</div>
+
+<h3>5.1 Tagged TLS Configuration (Barrier 1)</h3>
+<pre><code>export type NatsTlsConfig =
+  | { readonly mode: 'off' }        // explicitly refuse TLS even if server sets tls_required (1003)
+  | { readonly mode: 'auto';      readonly ca?: string; readonly cert?: string; readonly key?: string; readonly servername?: string; readonly rejectUnauthorized?: boolean }
+  | { readonly mode: 'starttls';  readonly ca?: string; readonly cert?: string; readonly key?: string; readonly servername?: string; readonly rejectUnauthorized?: boolean }
+  | { readonly mode: 'tls-first'; readonly ca?: string; readonly cert?: string; readonly key?: string; readonly servername?: string; readonly rejectUnauthorized?: boolean }</code></pre>
+<ul>
+  <li><b><code>auto</code> (default for <code>nats://</code>):</b> Upgrades via STARTTLS automatically when server sets <code>info.tls_required: true</code>; stays cleartext otherwise.</li>
+  <li><b><code>starttls</code> (default for <code>tls://</code>):</b> Requires <code>info.tls_required || info.tls_available</code> (else throws <code>1003</code>). Immediately pauses the raw TCP socket and detaches its temporary <code>INFO</code> <code>'data'</code> listener before calling <code>tls.connect({ socket, ... })</code> so no bytes race between raw and TLS listeners.</li>
+  <li><b><code>tls-first</code> (ADR-40):</b> Connects via direct <code>tls.connect({ host, port, ... })</code> before reading <code>INFO</code>.</li>
+  <li><b>Server URL scanner:</b> Dedicated character scanner handles <code>nats://</code>, <code>tls://</code>, bare <code>host:port</code>, IPv6 <code>[::1]:4222</code>, and embedded <code>user:pass@</code> or <code>token@</code> credentials in both initial seeds and discovered <code>info.connect_urls</code>.</li>
+</ul>
+
+<h3>5.2 Authentication (Tagged Union, Barrier 1)</h3>
+<pre><code>export type NatsAuthConfig =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'token';    readonly token: string }
+  | { readonly kind: 'userpass'; readonly user: string; readonly pass: string }
+  | { readonly kind: 'nkey';     readonly seed: string | Uint8Array } // Base32 'SU...' ASCII string or bytes
+  | { readonly kind: 'jwt';      readonly jwt: string | (() =&gt; string | Promise&lt;string&gt;); readonly seed: string | Uint8Array }
+  | { readonly kind: 'creds';    readonly creds: string | (() =&gt; string | Promise&lt;string&gt;) }</code></pre>
+<ul>
+  <li><b>NKeys &amp; Pure-TS RFC 8032 Ed25519:</b> Decodes Base32 <code>SU...</code> seeds (accepting UTF-8/ASCII string or <code>Uint8Array</code> of the Base32 seed), validates prefix + CRC16-XMODEM checksum, derives public key, and signs <code>info.nonce</code> via pure strict TS Curve25519 + <code>#crypto</code> <code>createHash('sha512')</code> (zero C Ed25519 dependency; works on OpenSSL 3 and mbedTLS). Zeroes ephemeral signing scalars after each handshake while retaining the seed in memory for reconnect signing until <code>close()</code> (which zeroes it).</li>
+  <li><b><code>.creds</code> parser &amp; rotation:</b> Accepts both 5-dash and 6-dash fence markers (<code>-----BEGIN NATS USER JWT-----</code> / <code>------END NATS USER JWT------</code>, matching real <code>nsc</code> output). Callback forms re-invoke on every reconnect for seamless JWT rotation.</li>
+</ul>
+</section>
+
+<section id="connection">
+<h2>6. Connection Pool, Reconnect, Ping/Pong &amp; Drain (ADR-40)</h2>
+<ul>
+  <li><b>Server pool &amp; discovery:</b> Shuffles seeds unless <code>noRandomize: true</code>; merges initial and mid-connection <code>info.connect_urls</code> cleanly. Handles <code>info.ldm === true</code> (lame-duck mode) by emitting <code>{ kind: 'ldm' }</code> and proactively rotating to another cluster server.</li>
+  <li><b><code>-ERR</code> fatal vs. non-fatal classification:</b>
+    <ul>
+      <li><b>Non-fatal (connection stays alive):</b> <code>Permissions Violation for Publish</code> and <code>Permissions Violation for Subscription</code> emit an async <code>{ kind: 'error', error }</code> status event without dropping the connection.</li>
+      <li><b>Fatal (trigger disconnect/reconnect or close):</b> <code>Stale Connection</code>, <code>Authorization Violation</code>, <code>User Authentication Expired</code>, <code>Maximum Payload Violation</code>, <code>Parser Error</code>.</li>
+    </ul>
+  </li>
+  <li><b>Strict reconnect replay ordering:</b> On reconnect: (1) authenticate + <code>CONNECT</code>, (2) verify <code>PING</code>/<code>PONG</code>, (3) replay all active <code>SUB</code>s (including muxed <code>_INBOX.*</code> and any pending <code>UNSUB &lt;sid&gt; &lt;remaining&gt;</code>, excluding completed subs), (4) flush bounded <code>reconnectBuf</code> (default <code>8 MiB</code>), (5) emit <code>{ kind: 'reconnected', server }</code>. This guarantees buffered <code>request()</code> calls never miss replies.</li>
+  <li><b>Ping/Pong liveness:</b> Sends <code>PING</code> every <code>pingIntervalMs</code> (default <code>120_000</code>), disconnects after <code>maxPingsOut</code> (default <code>2</code>), and immediately writes <code>PONG\r\n</code> ahead of publish backlog on server <code>PING</code>.</li>
+  <li><b>Reply-safe idempotent <code>drain()</code>:</b> Calling <code>drain()</code> twice returns the same promise. Steps: (1) reject new <code>subscribe()</code>/<code>request()</code> calls, (2) send <code>UNSUB</code> for every active subscription, (3) run internal <code>flush()</code> so server stops delivering new messages, (4) wait for all active subscription callbacks/iterators to drain buffered messages while <b>still allowing <code>publish()</code></b> (so request responders, Services endpoints, and JetStream consumers can send replies and <code>+ACK</code>s!), (5) run a final <code>flush()</code>, (6) close socket cleanly. Implements <code>[Symbol.asyncDispose]()</code>.</li>
+</ul>
+</section>
+
+<section id="pubsub-req">
+<h2>7. Core Pub/Sub, Queue Groups &amp; Request-Reply</h2>
+<ul>
+  <li><b>Publishing:</b> <code>publish(subject, payload?, opts?: { reply?; headers? })</code> validates both <code>subject</code> and <code>opts.reply</code> with <code>'publish'</code> scanner and enforces <code>info.max_payload</code> on UTF-8 byte lengths.</li>
+  <li><b>Separated Subscription Modes (Barrier 1 — no double-consumption):</b>
+    <ul>
+      <li><code>subscribe(subject, opts?): AsyncSubscription</code> — consumed strictly via <code>for await (const msg of sub)</code>.</li>
+      <li><code>subscribeCallback(subject, handler, opts?): CallbackSubscription</code> — invokes <code>handler(msg)</code> in FIFO order per subscription with zero unused async-iterator state.</li>
+      <li>Both enforce bounded ring buffers (<code>maxPendingMsgs: 65_536</code>, <code>maxPendingBytes: 64 MiB</code>, <code>onSlowConsumer: 'drop-newest' | 'error'</code>) and expose <code>unsubscribe(after?)</code> and <code>drain()</code>.</li>
+    </ul>
+  </li>
+  <li><b>Muxed Request-Reply:</b> Single wildcard <code>_INBOX.&lt;NUID&gt;.*</code> per connection.
+    <ul>
+      <li><code>request(subject, payload?, { timeoutMs, headers, signal }): Promise&lt;NatsMsg&gt;</code> — rejects immediately with <code>NatsRequestError (4002, 503 No Responders)</code>, <code>NatsTimeoutError (3002)</code>, or <code>AbortError (3004)</code>.</li>
+      <li><code>requestMany(subject, payload?, opts): AsyncIterable&lt;NatsMsg&gt;</code> — models termination strategy as a strict tagged union (Barrier 1):
+        <code>strategy: { readonly kind: 'count'; readonly maxMessages: number } | { readonly kind: 'sentinel' } | { readonly kind: 'jitter'; readonly stallMs: number; readonly maxMessages?: number }</code> (plus required <code>maxWaitMs</code>).</li>
+    </ul>
+  </li>
+</ul>
+</section>
+
+<section id="jetstream">
+<h2>8. JetStream Simplified Client (ADR-37, ADR-17, ADR-21, ADR-43, ADR-50)</h2>
+<p>Exported from <code>hyper-nats/jetstream</code>. Implements the modern ADR-37 Simplified JetStream API with pure-TS runtime JSON validators for all <code>$JS.API.*</code> replies.</p>
+
+<h3>8.1 Publishing, Async Pipeline &amp; Atomic Batches</h3>
+<ul>
+  <li><b><code>js.publish(subject, payload?, opts)</code>:</b> Supports <code>msgId</code>, <code>expectedStream</code>, <code>expectedLastMsgId</code>, <code>expectedLastSeq</code>, <code>expectedLastSubjectSeq</code>, and ADR-43 <code>ttl</code> (<code>Nats-TTL</code>). Returns typed <code>PubAck</code>.</li>
+  <li><b><code>js.publishAsync(subject, payload?, opts)</code>:</b> Awaits <code>maxAckPending</code> semaphore capacity before publishing and returns <code>{ readonly ack: Promise&lt;PubAck&gt; }</code> whose settlement is internally tracked by <code>js.publishAckPending()</code> (avoiding both forced serialization and unhandled rejection crashes).</li>
+  <li><b>ADR-50 Atomic Batch Publish (<code>js.batch()</code>):</b> Uses 1-based <code>Nats-Batch-Sequence</code> + <code>Nats-Batch-Id</code> with <b>no reply subject</b> on intermediate publishes and <code>Nats-Batch-Commit: 1</code> (request-reply) on commit, reading <code>batch</code> into <code>BatchPubAck.batchSize</code>. Supports <code>discard()</code> and fails the open batch immediately on disconnect so partial batches never corrupt across reconnects.</li>
+</ul>
+
+<h3>8.2 JetStream Manager (<code>jsm</code>) &amp; Direct Get (ADR-21)</h3>
+<ul>
+  <li>Full <code>$JS.API.*</code> CRUD for streams (<code>add</code>, <code>update</code>, <code>info</code>, <code>delete</code>, <code>purge</code>, <code>list</code>, <code>find</code>, <code>getMessage</code>, <code>deleteMessage</code>) and consumers (<code>add</code>, <code>update</code>, <code>info</code>, <code>delete</code>, <code>list</code>, <code>pause</code>, <code>resume</code>), with custom <code>domain</code> / <code>apiPrefix</code>.</li>
+  <li><b>ADR-21 Direct Get:</b>
+    <ul>
+      <li>Single Direct Get (<code>$JS.API.DIRECT.GET.&lt;stream&gt;</code>) decodes raw <code>HMSG</code> headers (<code>Nats-Stream</code>, <code>Nats-Sequence</code>, <code>Nats-Subject</code>, <code>Nats-Time-Stamp</code>, or <code>404</code> &rarr; <code>null</code>) through one shared Direct Get header decoder.</li>
+      <li>Multi-subject / batch Direct Get (<code>multi_last</code> / <code>batch</code>) opens a dedicated multi-reply inbox subscription collecting streamed <code>HMSG</code> entries until the server's End-Of-Batch status message (<code>204</code>/<code>404</code>).</li>
+    </ul>
+  </li>
+</ul>
+
+<h3>8.3 ADR-37 Pull Consumers, ADR-17 Ordered Consumers &amp; ACK Parsing</h3>
+<ul>
+  <li><b>Per-pull isolated inbox &amp; balance tracking in <code>consumer.consume(opts)</code>:</b>
+    <ul>
+      <li>Issues each pull request with a unique reply inbox <code>_INBOX.&lt;nuid&gt;.&lt;pullId&gt;</code> and tracks remaining unfulfilled messages and bytes per <code>pullId</code>.</li>
+      <li>Proactively refills once total pending across active pulls drops below <code>thresholdMessages</code> or <code>thresholdBytes</code>; on terminal status for a <code>pullId</code> (<code>400</code>, <code>404</code>, <code>408</code>, <code>409</code>), subtracts that pull's unfulfilled remainder immediately (preventing refill deadlock) and ignores any late frames for closed <code>pullId</code>s.</li>
+      <li>Distinguishes transient <code>409</code> statuses (<code>Leadership Change</code>, <code>Exceeded MaxWaiting</code>, <code>Server Shutdown</code> &rarr; backoff &amp; re-pull) from terminal statuses (<code>Consumer Deleted</code>, <code>Message Size Exceeds MaxBytes</code> &rarr; throw <code>NatsJetStreamError 4004</code>).</li>
+      <li><code>idle_heartbeat</code> watchdog detects missed heartbeats (2x interval) and re-issues pulls cleanly.</li>
+    </ul>
+  </li>
+  <li><b>ADR-17 <code>js.orderedConsumer(stream, opts)</code>:</b>
+    <ul>
+      <li>Enforces <b>contiguous <code>consumerSeq === expectedConsumerSeq</code></b> (starting at <code>1</code> per ephemeral consumer, resetting to <code>1</code> on recreate, and checking <code>100 Idle Heartbeat</code> <code>Nats-Last-Consumer &gt; lastConsumerSeq</code>) plus <b>strictly monotonic <code>streamSeq &gt; lastStreamSeq</code></b> (allowing legitimate <code>streamSeq</code> skips on filtered streams, purged streams, KV <code>watch</code>, and Object Store <code>get</code>!).</li>
+      <li>On gap, missed heartbeat, or disconnect: recreates the ephemeral consumer with <code>deliver_policy: 'by_start_sequence', opt_start_seq: lastStreamSeq + 1</code> <b>only when <code>lastStreamSeq &gt; 0</code></b>; if no message was received yet (<code>lastStreamSeq === 0</code>), preserves the caller's original <code>deliver_policy</code>!</li>
+    </ul>
+  </li>
+  <li><b><code>$JS.ACK.*</code> Reply Parsing (9-token v1 &amp; 11-token v2):</b> Parses both 9-token standard (<code>$JS.ACK.&lt;stream&gt;.&lt;consumer&gt;.&lt;delivered&gt;.&lt;sseq&gt;.&lt;cseq&gt;.&lt;ts&gt;.&lt;pending&gt;</code>) and <b>11-token v2</b> (<code>$JS.ACK.&lt;domain&gt;.&lt;acc_hash&gt;.&lt;stream&gt;.&lt;consumer&gt;.&lt;delivered&gt;.&lt;sseq&gt;.&lt;cseq&gt;.&lt;ts&gt;.&lt;pending&gt;</code>, mapping <code>domain === '_'</code> to <code>undefined</code>). Exposes <code>timestampNanos: bigint</code> (lossless) plus <code>timestampMs: number</code>.</li>
+  <li><b>Typed <code>JsMsg</code> Acks:</b> <code>ack()</code>, <code>ackSync(timeoutMs?)</code>, <code>nak(delayMs?)</code>, <code>working()</code>, <code>term(reason?)</code>.</li>
+</ul>
+</section>
+
+<section id="kv-obj">
+<h2>9. Key-Value (ADR-8) &amp; Object Store (ADR-20)</h2>
+
+<h3>9.1 Key-Value Store (<code>hyper-nats/kv</code>, ADR-8)</h3>
+<ul>
+  <li>Stream <code>KV_&lt;bucket&gt;</code>, subject <code>$KV.&lt;bucket&gt;.&lt;key&gt;</code>; sets <code>allow_msg_ttl: true</code> on stream creation when per-key TTL (ADR-43) is enabled.</li>
+  <li><b>Correct <code>DEL</code>/<code>PURGE</code> semantics:</b>
+    <ul>
+      <li><code>get(key)</code> and <code>keys(filter?)</code> filter out <code>KV-Operation: DEL</code> and <code>PURGE</code> markers (<code>get()</code> returns <code>null</code> for deleted/purged keys; <code>getRaw()</code> / <code>history()</code> expose markers explicitly).</li>
+      <li><code>create(key, value)</code> sends <code>Nats-Expected-Last-Subject-Sequence: 0</code>; on JetStream error <code>10071</code> (wrong last sequence), fetches the latest raw entry and — if its operation is <code>'DEL'</code> or <code>'PURGE'</code> — retries <code>update(key, value, latest.revision)</code> so re-creating a previously deleted key succeeds cleanly per ADR-8!</li>
+    </ul>
+  </li>
+  <li>Full API: <code>createBucket</code>, <code>open</code>, <code>deleteBucket</code>, <code>status</code>, <code>get</code>, <code>getRevision</code>, <code>put</code> (with optional ADR-43 <code>ttl</code>), <code>create</code>, <code>update</code>, <code>delete</code>, <code>purge</code>, <code>keys</code>, <code>history</code>, and <code>watch(filter?, { includeHistory, ignoreDeletes, metaOnly, onInitialized })</code> over ADR-17 Ordered Consumer.</li>
+</ul>
+
+<h3>9.2 Object Store (<code>hyper-nats/obj</code>, ADR-20)</h3>
+<ul>
+  <li>Stream <code>OBJ_&lt;bucket&gt;</code>, meta subject <code>$O.&lt;bucket&gt;.M.&lt;base64url(name)&gt;</code> (published with <code>Nats-Rollup: sub</code>), chunk subject <code>$O.&lt;bucket&gt;.C.&lt;nuid&gt;</code>.</li>
+  <li><b>Streaming <code>put</code> &amp; overwrite/delete cleanup:</b> Splits input into chunks (default <code>128 KiB</code>), computes running SHA-256 via <code>#crypto</code> <code>createHash('sha256')</code>, publishes chunks, commits meta with <code>Nats-Rollup: sub</code>, and purges previous <code>$O.&lt;bucket&gt;.C.&lt;oldNuid&gt;</code> chunks on overwrite or <code>delete()</code> (cleaning up orphaned chunks on abort).</li>
+  <li><b>Streaming <code>get</code> &amp; cross-client digest interop:</b> Short-circuits immediately with an empty stream when <code>meta.chunks === 0</code> (never hangs on an Ordered Consumer). Strips optional <code>'='</code> padding on <code>SHA-256=&lt;base64url&gt;</code> (matching both padded <code>nats.go</code>/<code>nats</code> CLI and unpadded Node digests) and throws <code>NatsObjectIntegrityError (5004)</code> on mismatch.</li>
+  <li><b>Links &amp; Seal:</b> Supports <code>addLink</code> / <code>addBucketLink</code> (with cycle protection: max 8 hops) and <code>seal()</code>.</li>
+</ul>
+</section>
+
+<section id="services">
+<h2>10. NATS Services / Micro API (ADR-32)</h2>
+<p>Exported from <code>hyper-nats/services</code>. Implements full ADR-32 microservice registration, discovery, and telemetry:</p>
+<ul>
+  <li><code>addService({ name, version, description?, metadata?, queueGroup? })</code> validates semantic version and service name, defaults <code>queueGroup</code> to <code>'q'</code> only when <code>queueGroup === undefined</code> (preserving explicit <code>queueGroup: ''</code> opt-out!), and registers <code>$SRV.PING</code>, <code>$SRV.INFO</code>, and <code>$SRV.STATS</code> responders (all, by name, by name + ID).</li>
+  <li>Supports nested groups (<code>svc.addGroup(prefix)</code> and <code>group.addGroup(subPrefix)</code>) and <code>addEndpoint(name, handler, opts?)</code>.</li>
+  <li>Measures endpoint latency with <code>performance.now()</code> (built natively in HyperTS; no <code>process.hrtime</code>) and reports full ADR-32 <code>STATS</code> fields: <code>num_requests</code>, <code>num_errors</code>, <code>last_error</code>, <code>processing_time</code> (ns), and <code>average_processing_time</code> (ns). Replies with <code>Nats-Service-Error</code> / <code>Nats-Service-Error-Code</code> headers on handler error.</li>
+  <li><code>svc.stop()</code> drains all endpoint and <code>$SRV.*</code> subscriptions cleanly.</li>
+</ul>
+</section>
+
+<section id="errors">
+<h2>11. Structured Error Hierarchy &amp; Numeric Codes</h2>
+<p>Every error inherits from <code>NatsError</code>, carries a stable numeric <code>code</code>, initializes every <code>readonly</code> field in its constructor, and passes <code>options</code> to <code>super(message, options)</code> without declaring an uninitialized <code>cause</code> field.</p>
+
+<table>
+  <thead><tr><th>Range</th><th>Class</th><th>Codes &amp; Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>1000–1099</code></td><td><code>NatsConnectionError</code></td><td><code>1001</code> connect failed · <code>1002</code> disconnected / closed · <code>1003</code> TLS required/rejected · <code>1004</code> reconnect buffer full · <code>1005</code> max reconnects reached · <code>1006</code> invalid config/URL · <code>1007</code> auth / NKey / JWT failed · <code>1008</code> draining / closed</td></tr>
+    <tr><td><code>2000–2099</code></td><td><code>NatsProtocolError</code></td><td><code>2001</code> invalid protocol op / control line cap · <code>2002</code> invalid header / subject / queue · <code>2003</code> payload exceeds <code>max_payload</code> · <code>2004</code> server <code>-ERR</code> (carries <code>fatal: boolean</code>) · <code>2005</code> invalid NKey seed / CRC16</td></tr>
+    <tr><td><code>3000–3099</code></td><td><code>NatsTimeoutError</code></td><td><code>3001</code> connect timeout · <code>3002</code> request / flush timeout · <code>3003</code> JetStream pull / ack timeout · <code>3004</code> aborted via <code>AbortSignal</code></td></tr>
+    <tr><td><code>4000–4099</code></td><td><code>NatsRequestError</code> / <code>NatsSlowConsumerError</code></td><td><code>4002</code> <code>503 No Responders</code> (<code>NatsRequestError</code>) · <code>4005</code> slow consumer dropped messages (<code>NatsSlowConsumerError</code>)</td></tr>
+    <tr><td><code>4100–4199</code></td><td><code>NatsJetStreamError</code></td><td><code>4101</code> JetStream API error (carries <code>status</code> &amp; <code>errCode</code>, e.g. <code>10059</code>, <code>10071</code>) · <code>4103</code> JetStream not enabled · <code>4104</code> terminal pull error (<code>409 Consumer Deleted</code> / <code>MaxBytes</code>)</td></tr>
+    <tr><td><code>5000–5099</code></td><td><code>NatsKvError</code> / <code>NatsObjectError</code> / <code>NatsObjectIntegrityError</code></td><td><code>5001</code> KV key not found / deleted · <code>5002</code> KV revision CAS mismatch · <code>5003</code> object not found / link cycle · <code>5004</code> <code>NatsObjectIntegrityError</code> (SHA-256 digest mismatch)</td></tr>
+    <tr><td><code>6000–6099</code></td><td><code>NatsSchemaError</code></td><td><code>6001</code> encode validation failed · <code>6002</code> invalid JSON payload · <code>6003</code> decode validation failed</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section id="hyperts-subpaths">
+<h2>12. HyperTS Subpaths: Realms, DI &amp; Schema</h2>
+
+<h3>12.1 Multi-Realm Support (<code>hyper-nats/realms</code>) <i>(HyperTS-only: requires <code>@hyperts/threads</code>)</i></h3>
+<p>All §3 <code>@hyperts/sys</code> multi-realm socket prerequisites are landed on <code>hyperts</code> <code>main</code>. <code>NatsRealmHandle</code> compiles with zero <code>threads:module-state-realm</code> refusals and implements <code>Symbol.asyncDispose</code> for clean per-realm drain on shutdown (note the §3 compiler nuance for indirect callbacks inside <code>serve({ realms: 4 })</code> handlers):</p>
+<pre><code>import { build, freeze, realmLocal, serve } from '@hyperts/threads'
+import { NatsRealmHandle } from 'hyper-nats/realms'
+import type { RealmNatsConfig } from 'hyper-nats/realms'
+
+const cfg = freeze(build((): RealmNatsConfig =&gt; ({
+  servers: ['nats://127.0.0.1:4222'],
+  name: 'api-worker',
+})))
+const nats = realmLocal(() =&gt; new NatsRealmHandle(cfg))
+
+const server = await serve({ port: 8080, realms: 4 }, async (req) =&gt; {
+  const nc = await nats.get().connect()
+  const reply = await nc.request('orders.status', await req.text(), { timeoutMs: 2000 })
+  return new Response(reply.string())
+})
+// On server.close(), each realm calls [Symbol.asyncDispose]() &rarr; nc.drain()</code></pre>
+
+<h3>12.2 Dependency Injection (<code>hyper-nats/di</code>) <i>(Requires <code>@hyperts/di</code>)</i></h3>
+<p>Exports <code>NATS_CONNECTION = Symbol.for('hyper-nats:connection')</code>, <code>NatsModule.forRoot(config)</code>, and <code>NatsModule.forRootAsync({ inject, useFactory })</code> using <code>useFactory</code> + <code>ManagedNatsLifecycle</code> registered via <code>describeClass(ManagedNatsLifecycle, { params: [NATS_CONNECTION], provides: [OnApplicationShutdown] })</code> (runs <code>drain()</code> with bounded <code>drainTimeoutMs</code> fallback to <code>close()</code>) — zero decorators and zero <code>bind&lt;T&gt;</code>.</p>
+
+<h3>12.3 Typed Schema Messaging &amp; KV (<code>hyper-nats/schema</code>) <i>(Requires <code>@hyperts/schema</code>; auto-plan requires HyperTS compiler)</i></h3>
+<p>Respects HyperTS's single-trailing-<code>PlanOf</code> rule (<code>answers-plans.ts:2292-2298</code>):</p>
+<ul>
+  <li><code>typedSubject&lt;T&gt;(nc, subject, plan?: PlanOf&lt;T&gt;)</code> — <code>publish(value)</code>, <code>subscribe()</code>, <code>subscribeCallback()</code>.</li>
+  <li><code>typedRequest&lt;TReq, TRes&gt;(nc, subject, plan?: PlanOf&lt;{ readonly req: TReq; readonly res: TRes }&gt;)</code> — takes a <b>single</b> trailing envelope plan and splits <code>req</code>/<code>res</code> sub-plans via <code>objectOf</code> / <code>fieldOf</code> / <code>subPlan</code> (<code>packages/schema/src/plan-walk.ts:76</code>).</li>
+  <li><code>typedKv&lt;T&gt;(kv, opts?, plan?: PlanOf&lt;T&gt;)</code> — validated JSON <code>get</code>, <code>put</code>, <code>create</code>, <code>update</code>, <code>watch</code> over <code>hyper-nats/kv</code>.</li>
+  <li>Plain Node.js callers (without the HyperTS compiler) MUST pass an explicit <code>PlanOf</code> as the trailing argument; HyperTS native builds auto-fill trailing <code>PlanOf</code> at compile time.</li>
+  <li><b>Composing subpaths together:</b> Inject <code>NATS_CONNECTION</code> via <code>hyper-nats/di</code> into services that wrap it with <code>typedSubject</code> / <code>typedRequest</code> / <code>typedKv</code>; in multi-realm servers, pass <code>await nats.get().connect()</code> from <code>hyper-nats/realms</code> into <code>hyper-nats/schema</code> or bind it into a per-realm DI container. <code>README.md</code> and <code>API.md</code> MUST document the Runtime Compatibility Matrix and combined subpath examples.</li>
+</ul>
+</section>
+
+<section id="conformance">
+<h2>13. Official ADR Conformance, Docker Topologies &amp; Head-to-Head Benchmarks</h2>
+
+<h3>13.1 Adopted Upstream Conformance Vectors &amp; ADR Matrices</h3>
+<table>
+  <thead><tr><th>Upstream Source</th><th>Adopted Vectors / Scenarios</th><th>Target Test File</th></tr></thead>
+  <tbody>
+    <tr><td><b>RFC 8032</b> + <code>nats-io/nkeys.js</code></td><td>Ed25519 signing/verify vectors, Base32 seed/pubkey prefixes (<code>U/A/O/S/C/N</code>), CRC16-XMODEM corruption rejection, 5/6-dash <code>.creds</code> parsing</td><td><code>test/conformance/ed25519-nkeys.test.ts</code></td></tr>
+    <tr><td><code>nats-io/nats.js</code> &amp; <code>nats-io/nats.go</code></td><td>1-byte TCP fragmentation fuzzing hitting the synchronous zero-copy hot path, adversarial malformed wire frames + framing-vs-decode separation, <code>MAX_CONTROL_LINE</code>, case-insensitive <code>NATS/1.0</code> headers/status, unified subject/queue/KV-key/service scanner matrix, 9/11-token <code>$JS.ACK.*</code> + bigint nanos, NUID</td><td><code>test/conformance/protocol-headers.test.ts</code></td></tr>
+    <tr><td><b>Negative TLS / mTLS / STARTTLS / <code>tls_first</code> Matrix</b></td><td><code>verify-full</code> wrong host fails <code>1003</code>, <code>verify-ca</code> wrong host passes, untrusted CA fails <code>1003</code>, expired cert fails <code>1003</code>, <code>tls_first</code> vs plaintext fails <code>1003</code>, STARTTLS against non-TLS server fails <code>1003</code>, mTLS valid vs missing client cert</td><td><code>test/conformance/tls-auth-matrix.test.ts</code></td></tr>
+    <tr><td><b>ADR-40</b> (Connection Spec)</td><td><code>auto</code>/STARTTLS vs. <code>tls_first</code>, shuffled seeds + <code>connect_urls</code> merge, lame-duck mode, fatal vs non-fatal <code>-ERR</code>, ping/pong timeout, reconnect buffer limit &amp; replay ordering, reply-safe <code>drain()</code>, <code>close()</code> race guard</td><td><code>test/integration/adr40-connection.test.ts</code></td></tr>
+    <tr><td><b>ADR-37, ADR-17, ADR-21, ADR-43, ADR-50</b></td><td>Per-pull inbox <code>consume</code>/<code>fetch</code>/<code>next</code>, <code>408</code>/<code>409</code> balance recovery, Ordered Consumer <code>consumerSeq</code> gap &amp; filtered-stream <code>streamSeq</code> skips, single &amp; multi-subject Direct Get, per-message <code>Nats-TTL</code>, atomic batch</td><td><code>test/integration/adr37-jetstream.test.ts</code></td></tr>
+    <tr><td><b>ADR-8, ADR-20, ADR-32</b></td><td>KV <code>create</code>-after-<code>delete</code>, <code>DEL</code>/<code>PURGE</code> filtering, <code>watch</code>, TTL; Object Store 0-byte, padded/unpadded SHA-256 interop, overwrite chunk purge, link cycles; Services <code>$SRV.*</code>, nested groups, <code>average_processing_time</code>, <code>queueGroup: ''</code></td><td><code>test/integration/adr-kv-obj-services.test.ts</code></td></tr>
+  </tbody>
+</table>
+
+<h3>13.2 Docker Topologies, Native Strict Binaries, Clean-Room Publish &amp; Benchmarks</h3>
+<ul>
+  <li><b>Standalone &amp; Negative TLS/Auth NATS 2.11+ (<code>test/docker/run-standalone.sh</code>, <code>run-conformance.sh</code> with <code>--native &lt;bin&gt;</code>):</b> TLS-on, TLS-off, wrong-host cert, expired cert, untrusted CA, mTLS, STARTTLS, <code>tls_first</code>, token, user/pass, NKeys, decentralized Operator/Account/User JWTs, JetStream, KV, Object Store, Services.</li>
+  <li><b>3-Node JetStream Raft Cluster (<code>test/docker/run-cluster.sh</code>):</b> Dynamic <code>connect_urls</code> discovery, node kill + failover reconnect, R=3 stream/consumer leader stepdown (<code>409 Leadership Change</code> recovery), lame-duck signal (<code>nats-server --signal ldm</code>), and KV/Object Store across nodes.</li>
+  <li><b>HyperTS Strict Native Binaries &amp; Clean-Room Publish:</b> <code>test/native/smoke.ts</code> and <code>test/native/conformance.ts</code> (<code>@hyperts/sys/{fs,process,net}</code> only, zero <code>node:*</code>) run in-process 1-byte TCP fragmentation + live Docker suites; clean-room <code>npm run build</code> + <code>npm pack</code> + consumer runtime &amp; <code>tsc</code> across all 5 standalone entrypoints pass with zero <code>@hyperts/*</code> packages installed.</li>
+  <li><b>Head-to-Head Benchmark vs <code>@nats-io/nats-core</code> (<code>bench/bench.ts</code>):</b> Live Docker NATS 2.11+ (3-round medians + <code>/usr/bin/time -p</code>) comparing <code>hyper-nats</code> (Node 24 + HyperTS Native <code>--release</code>) vs official <code>nats.js</code> on core publish throughput, pub/sub fanout, request-reply RTT, and JetStream pull throughput (wall + user/sys CPU + load), published in <code>README.md</code>.</li>
+</ul>
+</section>
+
+<section id="stages">
+<h2>14. Staged Delivery &amp; Verification Gates</h2>
+<p>Detailed wave schedule: <a href="../plans/hyper-nats-plan.html">Hyper-NATS Execution Plan</a>.</p>
+<table>
+  <thead><tr><th>Stage</th><th>Scope</th><th>Done Gate</th></tr></thead>
+  <tbody>
+    <tr><td><span class="tag s1">Stage 1</span></td><td>Zero-dep packaging (<code>src/sys/node-*.{js,d.ts}</code>, <code>tsconfig.build.json</code>) &middot; zero-copy streaming <code>protocol/</code> (parser, encoder, case-insensitive headers, unified scanner, NUID) &middot; <code>auth/</code> (pure-TS RFC 8032 Ed25519, NKeys, 5/6-dash <code>.creds</code>) &middot; <code>errors.ts</code> &middot; <code>config.ts</code></td><td>RFC 8032, NKeys, 1-byte TCP chunk-split, header &amp; subject conformance tests pass on Node &amp; HyperTS strict native; dual <code>tsc</code> green</td></tr>
+    <tr><td><span class="tag s2">Stage 2</span></td><td><code>connection/</code> (<code>auto</code>/STARTTLS + <code>tls_first</code>, synchronous <code>onSocketData</code> dispatch, ADR-40 pool/reconnect/LDM/ping/reply-safe <code>drain</code>, <code>close()</code> race guard) &middot; Core <code>subscribe</code> (<code>async function*</code>) / <code>subscribeCallback</code>, queue groups, muxed <code>request</code> / <code>requestMany</code> &middot; core <code>src/index.ts</code></td><td>Docker standalone + negative TLS/mTLS/NKeys/JWT + 3-node cluster failover &amp; LDM suites green on Node &amp; native</td></tr>
+    <tr><td><span class="tag s3">Stage 3</span></td><td><code>./jetstream</code> (ADR-37 publish/publishAsync/jsm/DirectGet/per-pull <code>consume</code>/<code>fetch</code>/<code>next</code>, 9/11-tok ACK, ADR-17 Ordered Consumer, ADR-43 TTL, ADR-50 batch)</td><td>Docker 3-node R=3 JetStream conformance suite (incl. leader stepdown, filtered skips &amp; gap recovery) green on Node &amp; native</td></tr>
+    <tr><td><span class="tag s4">Stage 4</span></td><td><code>./kv</code> (ADR-8) &middot; <code>./obj</code> (ADR-20 streaming + padded/unpadded SHA-256 + chunk purge) &middot; <code>./services</code> (ADR-32)</td><td>Docker ADR-8, ADR-20 (incl. 0-byte, corruption &amp; large stream backpressure), and ADR-32 suites green on Node &amp; native</td></tr>
+    <tr><td><span class="tag s4">Stage 5</span></td><td><code>./realms</code> &middot; <code>./di</code> &middot; <code>./schema</code> (<code>typedSubject</code>/<code>typedRequest</code>/<code>typedKv</code>) &middot; <code>README.md</code> (compatibility matrix, subpath examples, benchmarks) &middot; <code>API.md</code> &middot; clean-room <code>npm pack</code> (zero <code>@hyperts/*</code>) &middot; <code>test/native/{smoke,conformance}.ts</code> &middot; head-to-head benchmark vs <code>nats.js</code></td><td>All unit, conformance, Docker, native binary, clean-room publish, and benchmark gates green; single final-gate review + fact-keeper pass</td></tr>
+  </tbody>
+</table>
+</section>
+
+</main>
+</body>
+</html>

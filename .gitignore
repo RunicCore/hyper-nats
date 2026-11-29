@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.hyperts/
+.cache/
+.worktrees/
+.desktop-worker/
+.DS_Store
