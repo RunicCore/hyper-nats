@@ -1,0 +1,110 @@
+{
+  "name": "hyper-nats",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Full-featured strict TypeScript NATS, JetStream, KV, Object Store & Services client for HyperTS and Node.js",
+  "type": "module",
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "API.md"
+  ],
+  "exports": {
+    ".": {
+      "native": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./jetstream": {
+      "native": "./src/jetstream/index.ts",
+      "types": "./dist/jetstream/index.d.ts",
+      "default": "./dist/jetstream/index.js"
+    },
+    "./kv": {
+      "native": "./src/kv/index.ts",
+      "types": "./dist/kv/index.d.ts",
+      "default": "./dist/kv/index.js"
+    },
+    "./obj": {
+      "native": "./src/obj/index.ts",
+      "types": "./dist/obj/index.d.ts",
+      "default": "./dist/obj/index.js"
+    },
+    "./services": {
+      "native": "./src/services/index.ts",
+      "types": "./dist/services/index.d.ts",
+      "default": "./dist/services/index.js"
+    },
+    "./realms": {
+      "native": "./src/realms.ts",
+      "default": "./src/realms.ts"
+    },
+    "./di": {
+      "native": "./src/di.ts",
+      "default": "./src/di.ts"
+    },
+    "./schema": {
+      "native": "./src/schema.ts",
+      "default": "./src/schema.ts"
+    }
+  },
+  "imports": {
+    "#net": {
+      "native": "@hyperts/sys/net",
+      "default": "./src/sys/node-net.js"
+    },
+    "#tls": {
+      "native": "@hyperts/sys/tls",
+      "default": "./src/sys/node-tls.js"
+    },
+    "#crypto": {
+      "native": "@hyperts/sys/crypto",
+      "default": "./src/sys/node-crypto.js"
+    },
+    "#buffer": {
+      "native": "@hyperts/sys/buffer",
+      "default": "./src/sys/node-buffer.js"
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
+    "test": "node --test \"test/unit/**/*.test.ts\"",
+    "test:conformance": "node --test \"test/conformance/ed25519-nkeys.test.ts\" \"test/conformance/protocol-headers.test.ts\"",
+    "test:integration": "node --test \"test/integration/**/*.test.ts\""
+  },
+  "peerDependencies": {
+    "@hyperts/di": ">=0.0.0",
+    "@hyperts/schema": ">=0.0.0",
+    "@hyperts/sys": ">=0.0.0",
+    "@hyperts/threads": ">=0.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@hyperts/di": {
+      "optional": true
+    },
+    "@hyperts/schema": {
+      "optional": true
+    },
+    "@hyperts/sys": {
+      "optional": true
+    },
+    "@hyperts/threads": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@hyperts/compiler": "file:../hyperts/packages/compiler",
+    "@hyperts/di": "file:../hyperts/packages/di",
+    "@hyperts/schema": "file:../hyperts/packages/schema",
+    "@hyperts/sys": "file:../hyperts/packages/sys",
+    "@hyperts/threads": "file:../hyperts/packages/threads",
+    "@types/node": "24.19.2",
+    "typescript": "7.1.0-beta"
+  }
+}
