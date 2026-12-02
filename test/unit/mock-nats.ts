@@ -70,8 +70,8 @@ export class MockClientTransport implements NatsTransport {
   private errorHandler: ((err: Error) => void) | undefined
   private closed: boolean
   private recvBuf: Uint8Array
-  private readonly encoder: TextEncoder
-  private readonly decoder: TextDecoder
+  private readonly encoder: InstanceType<typeof TextEncoder>
+  private readonly decoder: InstanceType<typeof TextDecoder>
   noResponders: boolean
 
   constructor(server: MockNatsServer, url: ParsedServerUrl) {
@@ -169,7 +169,7 @@ export class MockClientTransport implements NatsTransport {
       const cr = this.findCrLf(this.recvBuf, 0)
       if (cr === -1) break
       const line = this.decoder.decode(this.recvBuf.subarray(0, cr))
-      const parts = line.split(' ').filter((p) => p.length > 0)
+      const parts = line.split(' ').filter((p: string) => p.length > 0)
       const op = (parts[0] ?? '').toUpperCase()
 
       if (op === 'PING') {
@@ -244,8 +244,8 @@ export class MockNatsServer {
   private readonly subs: MockSub[]
   private readonly streams: Map<string, MockStream>
   private readonly consumers: Map<string, MockConsumer>
-  private readonly encoder: TextEncoder
-  private readonly decoder: TextDecoder
+  private readonly encoder: InstanceType<typeof TextEncoder>
+  private readonly decoder: InstanceType<typeof TextDecoder>
   private readonly randomFn: () => number
   connectUrls: string[]
   failNextConnects: number
@@ -673,10 +673,11 @@ export class MockNatsServer {
       }
       if (typeof parsed.batch === 'number') {
         const startSeq = typeof parsed.seq === 'number' ? parsed.seq : 1
+        const filterSubj = typeof parsed.next_by_subj === 'string' ? parsed.next_by_subj : undefined
         let sent = 0
         for (let i = 0; i < stream.messages.length && sent < parsed.batch; i++) {
           const m = stream.messages[i]
-          if (m !== undefined && m.seq >= startSeq) {
+          if (m !== undefined && m.seq >= startSeq && (filterSubj === undefined || subjectMatches(filterSubj, m.subject))) {
             if (reply !== undefined) this.sendDirectMsg(reply, stream.name, m)
             sent++
           }

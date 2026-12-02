@@ -143,6 +143,7 @@ describe('NatsConnection core pub/sub, request-reply, and drain', () => {
     const firstClient = Array.from(server.clients)[0]
     assert.ok(firstClient !== undefined)
     firstClient.forceDisconnect()
+    await Promise.resolve()
 
     // Publish while disconnected -> enters reconnectBuf
     nc.publish('failover.topic', 'buffered-during-drop')

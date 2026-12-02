@@ -107,7 +107,7 @@ export class MsgHeaders {
     return out
   }
 
-  encode(encoder?: TextEncoder): Uint8Array {
+  encode(encoder?: InstanceType<typeof TextEncoder>): Uint8Array {
     const enc = encoder ?? new TextEncoder()
     return enc.encode(this.encodeToString())
   }

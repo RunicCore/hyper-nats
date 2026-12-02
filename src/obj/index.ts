@@ -279,6 +279,7 @@ export class ObjectStore {
     let received = 0
     for await (const dm of this.js.manager.streams.directGetBatch(targetStream, {
       seq: 1,
+      next_by_subj: chunkSubj,
       batch: info.chunks,
     })) {
       if (dm.subject !== chunkSubj) continue

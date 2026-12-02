@@ -13,7 +13,7 @@ type ActiveSocket = Socket | TLSSocket
 
 export class TcpTlsTransport implements NatsTransport {
   private socket: ActiveSocket
-  private readonly encoder: TextEncoder
+  private readonly encoder: InstanceType<typeof TextEncoder>
   private dataHandler: ((chunk: Uint8Array) => void) | undefined
   private closeHandler: ((hadError: boolean) => void) | undefined
   private errorHandler: ((err: Error) => void) | undefined

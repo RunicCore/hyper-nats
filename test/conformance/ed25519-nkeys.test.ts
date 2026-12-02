@@ -126,8 +126,9 @@ describe('NKeys Base32, CRC16-XMODEM & .creds Conformance', () => {
       assert.equal(kp.verify(new TextEncoder().encode(nonce), sigBytes), true)
       kp.clear()
 
-      // Corrupt last character -> CRC16 mismatch
-      const corrupted = seedStr.slice(0, -1) + (seedStr.endsWith('A') ? 'B' : 'A')
+      // Corrupt a CRC data character (second-to-last char; last Base32 char of 36 bytes has 2 unused padding bits)
+      const secondLast = seedStr.charAt(seedStr.length - 2)
+      const corrupted = seedStr.slice(0, -2) + (secondLast === 'A' ? 'B' : 'A') + seedStr.slice(-1)
       assert.throws(
         () => decodeSeed(corrupted),
         (err: unknown) => err instanceof NatsProtocolError && err.code === ERR_INVALID_NKEY,

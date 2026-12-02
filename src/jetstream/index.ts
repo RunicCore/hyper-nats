@@ -102,6 +102,7 @@ export interface DirectGetRequest {
 export interface DirectGetBatchRequest {
   readonly batch?: number
   readonly seq?: number
+  readonly next_by_subj?: string
   readonly multi_last?: readonly string[]
   readonly max_bytes?: number
 }
