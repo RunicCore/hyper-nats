@@ -168,7 +168,7 @@ export class NatsParser {
     let pos = this.readPos
     const limit = this.writePos - 1
     while (pos < limit) {
-      const cr = U8x16.findByte(this.buf, CR, pos)
+      const cr = pos >= this.buf.length ? -1 : U8x16.findByte(this.buf, pos, CR)
       if (cr === -1 || cr >= limit) return -1
       if (this.buf[cr + 1] === LF) return cr
       pos = cr + 1

@@ -128,7 +128,7 @@ function decodeAsciiRange(buf: Uint8Array, start: number, end: number): string {
 function findCrLf(buf: Uint8Array, start: number, end: number): number {
   let pos = start
   while (pos < end - 1) {
-    const cr = U8x16.findByte(buf, CR, pos)
+    const cr = pos >= buf.length ? -1 : U8x16.findByte(buf, pos, CR)
     if (cr === -1 || cr >= end - 1) return -1
     if (buf[cr + 1] === LF) return cr
     pos = cr + 1
@@ -205,7 +205,7 @@ export function decodeHeaders(
       // Terminating blank line
       return hdrs
     }
-    const colon = U8x16.findByte(buf, COLON, pos)
+    const colon = pos >= buf.length ? -1 : U8x16.findByte(buf, pos, COLON)
     if (colon === -1 || colon >= cr || colon === pos) {
       throw new NatsProtocolError(ERR_INVALID_SYNTAX, 'Malformed NATS/1.0 header line (missing colon)', true)
     }

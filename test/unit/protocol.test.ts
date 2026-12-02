@@ -24,12 +24,12 @@ import {
 describe('#simd U8x16.findByte', () => {
   it('finds bytes at boundary offsets and returns -1 when absent', () => {
     const buf = new Uint8Array([10, 20, 13, 10, 65, 66, 13, 10])
-    assert.equal(U8x16.findByte(buf, 13, 0), 2)
-    assert.equal(U8x16.findByte(buf, 13, 2), 2)
-    assert.equal(U8x16.findByte(buf, 13, 3), 6)
-    assert.equal(U8x16.findByte(buf, 13, 7), -1)
-    assert.equal(U8x16.findByte(buf, 99, 0), -1)
-    assert.equal(U8x16.findByte(buf, 10, 100), -1)
+    assert.equal(U8x16.findByte(buf, 0, 13), 2)
+    assert.equal(U8x16.findByte(buf, 2, 13), 2)
+    assert.equal(U8x16.findByte(buf, 3, 13), 6)
+    assert.equal(U8x16.findByte(buf, 7, 13), -1)
+    assert.equal(U8x16.findByte(buf, 0, 99), -1)
+    assert.throws(() => U8x16.findByte(buf, 100, 10), RangeError)
   })
 })
 
