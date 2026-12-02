@@ -71,7 +71,7 @@ describe('Protocol & Headers Conformance Suite', () => {
     }
 
     assert.deepEqual(frames, [
-      'INFO:57',
+      'INFO:58',
       'PING',
       '+OK',
       'PONG',

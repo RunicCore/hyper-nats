@@ -1,10 +1,12 @@
 import {
-  decode as schemaDecode,
-  encode as schemaEncode,
   fieldOf,
   objectOf,
-  type PlanOf,
+  prepare,
+  runDecode,
+  runEncode,
   subPlan,
+  type PlanOf,
+  type Program,
 } from '@hyperts/schema'
 import {
   type CallbackSubscription,
@@ -40,19 +42,18 @@ function requirePlan<T>(plan: PlanOf<T> | undefined, apiName: string): PlanOf<T>
   return plan
 }
 
-function encodeTyped<T>(value: T, plan: PlanOf<T>): string {
-  try {
-    return JSON.stringify(schemaEncode(value, plan))
-  } catch (err) {
+function encodeTyped<T>(value: T, program: Program): string {
+  const res = runEncode(program, value)
+  if ('issues' in res) {
     throw new NatsSchemaError(
       ERR_SCHEMA_ENCODE,
-      `Schema encode failed: ${err instanceof Error ? err.message : String(err)}`,
-      { cause: err },
+      `Schema encode failed: ${res.issues.map((i) => i.code).join(', ')}`,
     )
   }
+  return JSON.stringify(res.value)
 }
 
-function decodeTyped<T>(text: string, plan: PlanOf<T>): T {
+function decodeTyped<T>(text: string, program: Program): T {
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
@@ -63,30 +64,29 @@ function decodeTyped<T>(text: string, plan: PlanOf<T>): T {
       { cause: err },
     )
   }
-  try {
-    return schemaDecode(parsed, plan)
-  } catch (err) {
+  const res = runDecode<T>(program, parsed)
+  if ('issues' in res) {
     throw new NatsSchemaError(
       ERR_SCHEMA_DECODE,
-      `Schema decode failed: ${err instanceof Error ? err.message : String(err)}`,
-      { cause: err },
+      `Schema decode failed: ${res.issues.map((i) => i.code).join(', ')}`,
     )
   }
+  return res.value
 }
 
 export class TypedSubject<T> {
   private readonly nc: NatsConnection
   readonly subject: string
-  private readonly plan: PlanOf<T>
+  private readonly program: Program
 
   constructor(nc: NatsConnection, subject: string, plan: PlanOf<T>) {
     this.nc = nc
     this.subject = subject
-    this.plan = plan
+    this.program = prepare(plan)
   }
 
   publish(value: T, opts?: PublishOptions): void {
-    const encoded = encodeTyped(value, this.plan)
+    const encoded = encodeTyped(value, this.program)
     this.nc.publish(this.subject, encoded, opts)
   }
 
@@ -94,7 +94,7 @@ export class TypedSubject<T> {
     const sub = this.nc.subscribe(this.subject, opts)
     try {
       for await (const raw of sub) {
-        const value = decodeTyped(raw.string(), this.plan)
+        const value = decodeTyped<T>(raw.string(), this.program)
         yield { value, raw }
       }
     } finally {
@@ -109,7 +109,7 @@ export class TypedSubject<T> {
     return this.nc.subscribeCallback(
       this.subject,
       async (raw) => {
-        const value = decodeTyped(raw.string(), this.plan)
+        const value = decodeTyped<T>(raw.string(), this.program)
         await handler({ value, raw })
       },
       opts,
@@ -128,8 +128,8 @@ export function typedSubject<T>(
 export class TypedRequest<TReq, TRes> {
   private readonly nc: NatsConnection
   readonly subject: string
-  private readonly reqPlan: PlanOf<TReq>
-  private readonly resPlan: PlanOf<TRes>
+  private readonly reqProgram: Program
+  private readonly resProgram: Program
 
   constructor(
     nc: NatsConnection,
@@ -139,14 +139,14 @@ export class TypedRequest<TReq, TRes> {
   ) {
     this.nc = nc
     this.subject = subject
-    this.reqPlan = reqPlan
-    this.resPlan = resPlan
+    this.reqProgram = prepare(reqPlan)
+    this.resProgram = prepare(resPlan)
   }
 
   async request(payload: TReq, opts?: RequestOptions): Promise<TypedMsg<TRes>> {
-    const encoded = encodeTyped(payload, this.reqPlan)
+    const encoded = encodeTyped(payload, this.reqProgram)
     const raw = await this.nc.request(this.subject, encoded, opts)
-    const value = decodeTyped(raw.string(), this.resPlan)
+    const value = decodeTyped<TRes>(raw.string(), this.resProgram)
     return { value, raw }
   }
 
@@ -157,9 +157,9 @@ export class TypedRequest<TReq, TRes> {
     return this.nc.subscribeCallback(
       this.subject,
       async (raw) => {
-        const reqVal = decodeTyped(raw.string(), this.reqPlan)
+        const reqVal = decodeTyped<TReq>(raw.string(), this.reqProgram)
         const resVal = await handler({ value: reqVal, raw })
-        raw.respond(encodeTyped(resVal, this.resPlan))
+        raw.respond(encodeTyped(resVal, this.resProgram))
       },
       opts,
     )
@@ -175,37 +175,37 @@ export function typedRequest<TReq, TRes>(
   const obj = objectOf(envelopePlan)
   const reqField = fieldOf(obj, 'req')
   const resField = fieldOf(obj, 'res')
-  const reqPlan = subPlan<TReq>(reqField)
-  const resPlan = subPlan<TRes>(resField)
+  const reqPlan = subPlan<TReq>(envelopePlan, reqField.type)
+  const resPlan = subPlan<TRes>(envelopePlan, resField.type)
   return new TypedRequest(nc, subject, reqPlan, resPlan)
 }
 
 export class TypedKv<T> {
   private readonly store: KeyValue
-  private readonly plan: PlanOf<T>
+  private readonly program: Program
 
   constructor(store: KeyValue, plan: PlanOf<T>) {
     this.store = store
-    this.plan = plan
+    this.program = prepare(plan)
   }
 
   async get(key: string): Promise<TypedKvEntry<T> | null> {
     const entry = await this.store.get(key)
     if (entry === null) return null
-    const value = decodeTyped(entry.string(), this.plan)
+    const value = decodeTyped<T>(entry.string(), this.program)
     return { value, entry }
   }
 
   put(key: string, value: T, opts?: KvPutOptions): Promise<number> {
-    return this.store.put(key, encodeTyped(value, this.plan), opts)
+    return this.store.put(key, encodeTyped(value, this.program), opts)
   }
 
   create(key: string, value: T, opts?: KvPutOptions): Promise<number> {
-    return this.store.create(key, encodeTyped(value, this.plan), opts)
+    return this.store.create(key, encodeTyped(value, this.program), opts)
   }
 
   update(key: string, value: T, lastRevision: number, opts?: KvPutOptions): Promise<number> {
-    return this.store.update(key, encodeTyped(value, this.plan), lastRevision, opts)
+    return this.store.update(key, encodeTyped(value, this.program), lastRevision, opts)
   }
 
   delete(key: string, opts?: KvDeleteOptions): Promise<number> {
@@ -216,7 +216,7 @@ export class TypedKv<T> {
     const watcher = this.store.watch(filter, { ...opts, ignoreDeletes: true })
     try {
       for await (const entry of watcher) {
-        const value = decodeTyped(entry.string(), this.plan)
+        const value = decodeTyped<T>(entry.string(), this.program)
         yield { value, entry }
       }
     } finally {

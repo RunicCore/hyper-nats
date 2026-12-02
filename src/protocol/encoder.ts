@@ -24,7 +24,7 @@ export interface ConnectPayload {
 }
 
 export class WireEncoder {
-  private readonly textEncoder: TextEncoder
+  private readonly textEncoder: InstanceType<typeof TextEncoder>
   private scratch: Uint8Array
 
   constructor(initialCapacity = INITIAL_SCRATCH_BYTES) {
