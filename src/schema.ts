@@ -1,6 +1,5 @@
 import {
   fieldOf,
-  objectOf,
   prepare,
   runDecode,
   runEncode,
@@ -90,16 +89,19 @@ export class TypedSubject<T> {
     this.nc.publish(this.subject, encoded, opts)
   }
 
-  async *subscribe(opts?: SubscribeOptions): AsyncGenerator<TypedMsg<T>, void, undefined> {
+  subscribe(opts?: SubscribeOptions): AsyncGenerator<TypedMsg<T>, void, undefined> {
     const sub = this.nc.subscribe(this.subject, opts)
-    try {
-      for await (const raw of sub) {
-        const value = decodeTyped<T>(raw.string(), this.program)
-        yield { value, raw }
+    const program = this.program
+    return (async function* () {
+      try {
+        for await (const raw of sub) {
+          const value = decodeTyped<T>(raw.string(), program)
+          yield { value, raw }
+        }
+      } finally {
+        sub.unsubscribe()
       }
-    } finally {
-      sub.unsubscribe()
-    }
+    })()
   }
 
   subscribeCallback(
@@ -172,11 +174,16 @@ export function typedRequest<TReq, TRes>(
   plan?: PlanOf<{ readonly req: TReq; readonly res: TRes }>,
 ): TypedRequest<TReq, TRes> {
   const envelopePlan = requirePlan(plan, 'typedRequest')
-  const obj = objectOf(envelopePlan)
-  const reqField = fieldOf(obj, 'req')
-  const resField = fieldOf(obj, 'res')
-  const reqPlan = subPlan<TReq>(envelopePlan, reqField.type)
-  const resPlan = subPlan<TRes>(envelopePlan, resField.type)
+  const reqField = fieldOf(envelopePlan.defs, envelopePlan.root, 'req')
+  const resField = fieldOf(envelopePlan.defs, envelopePlan.root, 'res')
+  if (reqField === undefined || resField === undefined) {
+    throw new NatsSchemaError(
+      ERR_SCHEMA_ENCODE,
+      'typedRequest envelope plan must be an object with "req" and "res" fields',
+    )
+  }
+  const reqPlan: PlanOf<TReq> = subPlan(envelopePlan, reqField.plan)
+  const resPlan: PlanOf<TRes> = subPlan(envelopePlan, resField.plan)
   return new TypedRequest(nc, subject, reqPlan, resPlan)
 }
 
@@ -227,7 +234,6 @@ export class TypedKv<T> {
 
 export function typedKv<T>(
   store: KeyValue,
-  _opts?: Record<string, never>,
   plan?: PlanOf<T>,
 ): TypedKv<T> {
   return new TypedKv(store, requirePlan(plan, 'typedKv'))

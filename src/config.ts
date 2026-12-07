@@ -7,6 +7,13 @@ import {
   readStringArray,
 } from './protocol/json.ts'
 
+export type NatsTlsVerification = 'full' | 'ca' | 'insecure'
+
+export type TlsCheckServerIdentity = (
+  hostname: string,
+  cert: { readonly raw?: Uint8Array },
+) => Error | undefined
+
 export type NatsTlsConfig =
   | { readonly mode: 'off' }
   | {
@@ -15,7 +22,9 @@ export type NatsTlsConfig =
       readonly cert?: string
       readonly key?: string
       readonly servername?: string
+      readonly verification?: NatsTlsVerification
       readonly rejectUnauthorized?: boolean
+      readonly checkServerIdentity?: TlsCheckServerIdentity
     }
   | {
       readonly mode: 'starttls'
@@ -23,7 +32,9 @@ export type NatsTlsConfig =
       readonly cert?: string
       readonly key?: string
       readonly servername?: string
+      readonly verification?: NatsTlsVerification
       readonly rejectUnauthorized?: boolean
+      readonly checkServerIdentity?: TlsCheckServerIdentity
     }
   | {
       readonly mode: 'tls-first'
@@ -31,7 +42,9 @@ export type NatsTlsConfig =
       readonly cert?: string
       readonly key?: string
       readonly servername?: string
+      readonly verification?: NatsTlsVerification
       readonly rejectUnauthorized?: boolean
+      readonly checkServerIdentity?: TlsCheckServerIdentity
     }
 
 export type NatsAuthConfig =
@@ -92,7 +105,7 @@ export interface NatsTransport {
   onData(handler: (chunk: Uint8Array) => void): void
   onClose(handler: (hadError: boolean) => void): void
   onError(handler: (err: Error) => void): void
-  upgradeTls?(tls: NatsTlsConfig, host: string): Promise<void>
+  upgradeTls?(tls: NatsTlsConfig, host: string, connectTimeoutMs?: number): Promise<void>
 }
 
 export type NatsTransportFactory = (
@@ -119,6 +132,74 @@ export interface NatsConnectionOptions {
   readonly inboxPrefix?: string
   readonly transportFactory?: NatsTransportFactory
   readonly randomFn?: () => number
+}
+
+export function isIpLiteral(host: string): boolean {
+  const len = host.length
+  if (len === 0) return false
+  // IPv6 literal contains ':'
+  if (host.indexOf(':') !== -1) return true
+  // Check IPv4 dotted-quad: 4 decimal octets 0..255
+  let dots = 0
+  let octetVal = 0
+  let octetDigits = 0
+  for (let i = 0; i < len; i++) {
+    const c = host.charCodeAt(i)
+    if (c === 46) {
+      if (octetDigits === 0 || octetVal > 255) return false
+      dots++
+      if (dots > 3) return false
+      octetVal = 0
+      octetDigits = 0
+    } else if (c >= 48 && c <= 57) {
+      octetDigits++
+      if (octetDigits > 3) return false
+      octetVal = octetVal * 10 + (c - 48)
+    } else {
+      return false
+    }
+  }
+  return dots === 3 && octetDigits > 0 && octetVal <= 255
+}
+
+export function validateTlsConfig(tls: NatsTlsConfig): void {
+  if (tls.mode === 'off') return
+  const v = tls.verification
+  if (v === undefined) return
+  if (v === 'full' && tls.rejectUnauthorized === false) {
+    throw new NatsConnectionError(
+      ERR_INVALID_CONFIG,
+      'Conflicting TLS config: verification "full" cannot be combined with rejectUnauthorized: false',
+    )
+  }
+  if (v === 'ca') {
+    if (tls.rejectUnauthorized === false) {
+      throw new NatsConnectionError(
+        ERR_INVALID_CONFIG,
+        'Conflicting TLS config: verification "ca" cannot be combined with rejectUnauthorized: false',
+      )
+    }
+    if (tls.checkServerIdentity !== undefined) {
+      throw new NatsConnectionError(
+        ERR_INVALID_CONFIG,
+        'Conflicting TLS config: verification "ca" cannot be combined with custom checkServerIdentity',
+      )
+    }
+  }
+  if (v === 'insecure') {
+    if (tls.rejectUnauthorized === true) {
+      throw new NatsConnectionError(
+        ERR_INVALID_CONFIG,
+        'Conflicting TLS config: verification "insecure" cannot be combined with rejectUnauthorized: true',
+      )
+    }
+    if (tls.checkServerIdentity !== undefined) {
+      throw new NatsConnectionError(
+        ERR_INVALID_CONFIG,
+        'Conflicting TLS config: verification "insecure" cannot be combined with custom checkServerIdentity',
+      )
+    }
+  }
 }
 
 export function parseServerUrl(rawInput: string): ParsedServerUrl {

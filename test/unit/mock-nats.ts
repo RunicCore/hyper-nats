@@ -39,12 +39,24 @@ interface MockStream {
   readonly messages: StoredStreamMsg[]
   readonly seenMsgIds: Set<string>
   lastSeq: number
+  retention?: string
+  storage?: string
+  discard?: string
+  duplicateWindow?: number
+  sealed?: boolean
+  denyDelete?: boolean
+  denyPurge?: boolean
+  allowRollupHdrs?: boolean
 }
 
 interface MockConsumer {
   readonly stream: string
   readonly name: string
   readonly filterSubjects: string[]
+  readonly deliverPolicy?: string
+  readonly ackPolicy?: string
+  readonly replayPolicy?: string
+  readonly inactiveThreshold?: number
   cursorSeq: number
   consumerSeq: number
   deleted: boolean
@@ -145,8 +157,9 @@ export class MockClientTransport implements NatsTransport {
 
   onData(handler: (chunk: Uint8Array) => void): void {
     this.dataHandler = handler
-    // Send initial INFO frame as soon as listener attaches
-    this.emitText(`INFO ${JSON.stringify(this.server.getInfo(this.url))}\r\n`)
+    if (!this.server.suppressInitialInfo) {
+      this.emitText(`INFO ${JSON.stringify(this.server.getInfo(this.url))}\r\n`)
+    }
   }
 
   onClose(handler: (hadError: boolean) => void): void {
@@ -174,7 +187,9 @@ export class MockClientTransport implements NatsTransport {
 
       if (op === 'PING') {
         this.recvBuf = this.recvBuf.slice(cr + 2)
-        this.emitText('PONG\r\n')
+        if (!this.server.suppressPong) {
+          this.emitText('PONG\r\n')
+        }
         continue
       }
       if (op === 'PONG') {
@@ -183,6 +198,19 @@ export class MockClientTransport implements NatsTransport {
       }
       if (op === 'CONNECT') {
         this.recvBuf = this.recvBuf.slice(cr + 2)
+        const jsonStart = line.indexOf('{')
+        if (jsonStart !== -1) {
+          try {
+            const val: unknown = JSON.parse(line.slice(jsonStart))
+            if (typeof val === 'object' && val !== null && !Array.isArray(val)) {
+              const rec: Record<string, unknown> = {}
+              for (const [k, v] of Object.entries(val)) rec[k] = v
+              this.server.connectPayloads.push(rec)
+            }
+          } catch {
+            // ignore
+          }
+        }
         continue
       }
       if (op === 'SUB') {
@@ -241,28 +269,50 @@ export class MockClientTransport implements NatsTransport {
 
 export class MockNatsServer {
   readonly clients: Set<MockClientTransport>
+  readonly connectPayloads: Record<string, unknown>[]
+  readonly subFrames: Array<{ readonly sid: number; readonly subject: string; readonly queue: string | undefined }>
+  readonly deletedConsumers: string[]
+  readonly createdConsumers: string[]
   private readonly subs: MockSub[]
   private readonly streams: Map<string, MockStream>
   private readonly consumers: Map<string, MockConsumer>
+  private readonly batches: Map<string, number>
   private readonly encoder: InstanceType<typeof TextEncoder>
   private readonly decoder: InstanceType<typeof TextDecoder>
   private readonly randomFn: () => number
   connectUrls: string[]
   failNextConnects: number
   injectNextPull409LeadershipChange: boolean
+  injectNextPullHeartbeatLastConsumer: number | undefined
+  suppressInitialInfo: boolean
+  suppressPong: boolean
+  disableJetStream: boolean
+  silentDirectGet: boolean
+  failNextAckSync: boolean
   connectCount: number
 
   constructor(seed = 42) {
     this.clients = new Set<MockClientTransport>()
+    this.connectPayloads = []
+    this.subFrames = []
+    this.deletedConsumers = []
+    this.createdConsumers = []
     this.subs = []
     this.streams = new Map<string, MockStream>()
     this.consumers = new Map<string, MockConsumer>()
+    this.batches = new Map<string, number>()
     this.encoder = new TextEncoder()
     this.decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: false })
     this.randomFn = createSeededRandom(seed)
     this.connectUrls = []
     this.failNextConnects = 0
     this.injectNextPull409LeadershipChange = false
+    this.injectNextPullHeartbeatLastConsumer = undefined
+    this.suppressInitialInfo = false
+    this.suppressPong = false
+    this.disableJetStream = false
+    this.silentDirectGet = false
+    this.failNextAckSync = false
     this.connectCount = 0
   }
 
@@ -275,7 +325,7 @@ export class MockNatsServer {
       headers: true,
       max_payload: 1_048_576,
       proto: 1,
-      jetstream: true,
+      jetstream: !this.disableJetStream,
       connect_urls: this.connectUrls.length > 0 ? this.connectUrls : undefined,
     }
   }
@@ -307,6 +357,7 @@ export class MockNatsServer {
   }
 
   addSub(conn: MockClientTransport, sid: number, subject: string, queue: string | undefined): void {
+    this.subFrames.push({ sid, subject, queue })
     this.subs.push({ conn, sid, subject, queue, remainingMax: undefined })
   }
 
@@ -400,10 +451,23 @@ export class MockNatsServer {
   ): void {
     // Handle mock JetStream API requests
     if (subject.startsWith('$JS.API.')) {
+      if (this.disableJetStream) {
+        if (reply !== undefined && sender.noResponders) {
+          const noRespHdr = this.encoder.encode('NATS/1.0 503\r\n\r\n')
+          this.publishFromServer(reply, new Uint8Array(0), noRespHdr)
+        }
+        return
+      }
       this.handleJsApi(sender, subject, reply, body)
       return
     }
     if (subject.startsWith('$JS.ACK.')) {
+      if (this.failNextAckSync && reply !== undefined) {
+        this.failNextAckSync = false
+        const noRespHdr = this.encoder.encode('NATS/1.0 503\r\n\r\n')
+        this.publishFromServer(reply, new Uint8Array(0), noRespHdr)
+        return
+      }
       if (reply !== undefined) {
         this.publishFromServer(reply, this.encoder.encode('+OK'), undefined)
       }
@@ -430,7 +494,9 @@ export class MockNatsServer {
     reply: string | undefined,
     body: Uint8Array,
     rawHdr: Uint8Array | undefined,
+    wireSubject?: string,
   ): boolean {
+    const deliverSubject = wireSubject ?? subject
     const queueGroups = new Map<string, MockSub[]>()
     let matched = false
     const snapshot = this.subs.slice()
@@ -443,14 +509,14 @@ export class MockNatsServer {
         list.push(sub)
         queueGroups.set(sub.queue, list)
       } else {
-        this.deliverRaw(sub, subject, reply, body, rawHdr)
+        this.deliverRaw(sub, deliverSubject, reply, body, rawHdr)
       }
     }
     for (const group of queueGroups.values()) {
       const idx = Math.floor(this.randomFn() * group.length)
       const chosen = group[idx]
       if (chosen !== undefined) {
-        this.deliverRaw(chosen, subject, reply, body, rawHdr)
+        this.deliverRaw(chosen, deliverSubject, reply, body, rawHdr)
       }
     }
     return matched
@@ -461,8 +527,9 @@ export class MockNatsServer {
     body: Uint8Array,
     rawHdr: Uint8Array | undefined,
     reply?: string,
+    wireSubject?: string,
   ): void {
-    this.routeToSubs(subject, reply, body, rawHdr)
+    this.routeToSubs(subject, reply, body, rawHdr, wireSubject)
   }
 
   private findStreamForSubject(subject: string): MockStream | undefined {
@@ -485,6 +552,31 @@ export class MockNatsServer {
     rawHdr: Uint8Array | undefined,
   ): void {
     const hdrs = this.parseSimpleHeaders(rawHdr)
+    const batchId = hdrs?.get('Nats-Batch-Id')
+    if (batchId !== undefined) {
+      const count = (this.batches.get(batchId) ?? 0) + 1
+      this.batches.set(batchId, count)
+      stream.lastSeq++
+      stream.messages.push({
+        seq: stream.lastSeq,
+        subject,
+        data: body.slice(),
+        headers: hdrs,
+        time: new Date().toISOString(),
+      })
+      if (hdrs?.get('Nats-Batch-Commit') === '1' && reply !== undefined) {
+        this.batches.delete(batchId)
+        const ack = JSON.stringify({
+          stream: stream.name,
+          seq: stream.lastSeq,
+          batch: batchId,
+          count,
+        })
+        this.publishFromServer(reply, this.encoder.encode(ack), undefined)
+      }
+      return
+    }
+
     const msgId = hdrs?.get('Nats-Msg-Id')
     if (msgId !== undefined && stream.seenMsgIds.has(msgId)) {
       if (reply !== undefined) {
@@ -585,8 +677,34 @@ export class MockNatsServer {
         messages: [],
         seenMsgIds: new Set<string>(),
         lastSeq: 0,
+        retention: typeof parsed.retention === 'string' ? parsed.retention : 'limits',
+        storage: typeof parsed.storage === 'string' ? parsed.storage : 'file',
+        discard: typeof parsed.discard === 'string' ? parsed.discard : 'old',
+        duplicateWindow: typeof parsed.duplicate_window === 'number' ? parsed.duplicate_window : undefined,
+        sealed: parsed.sealed === true,
+        denyDelete: parsed.deny_delete === true,
+        denyPurge: parsed.deny_purge === true,
+        allowRollupHdrs: parsed.allow_rollup_hdrs === true,
       }
       this.streams.set(name, stream)
+      this.replyJson(reply, this.streamInfoJson(stream))
+      return
+    }
+
+    if (subject.startsWith('$JS.API.STREAM.UPDATE.')) {
+      const name = subject.slice('$JS.API.STREAM.UPDATE.'.length)
+      const stream = this.streams.get(name)
+      if (stream === undefined) {
+        this.replyJson(reply, { error: { code: 404, err_code: 10059, description: 'stream not found' } })
+        return
+      }
+      if (typeof parsed.sealed === 'boolean') stream.sealed = parsed.sealed
+      if (typeof parsed.deny_delete === 'boolean') stream.denyDelete = parsed.deny_delete
+      if (typeof parsed.deny_purge === 'boolean') stream.denyPurge = parsed.deny_purge
+      if (typeof parsed.allow_rollup_hdrs === 'boolean') stream.allowRollupHdrs = parsed.allow_rollup_hdrs
+      if (typeof parsed.retention === 'string') stream.retention = parsed.retention
+      if (typeof parsed.storage === 'string') stream.storage = parsed.storage
+      if (typeof parsed.discard === 'string') stream.discard = parsed.discard
       this.replyJson(reply, this.streamInfoJson(stream))
       return
     }
@@ -599,6 +717,41 @@ export class MockNatsServer {
         return
       }
       this.replyJson(reply, this.streamInfoJson(stream))
+      return
+    }
+
+    if (subject.startsWith('$JS.API.STREAM.MSG.GET.')) {
+      const name = subject.slice('$JS.API.STREAM.MSG.GET.'.length)
+      const stream = this.streams.get(name)
+      if (stream === undefined) {
+        this.replyJson(reply, { error: { code: 404, err_code: 10059, description: 'stream not found' } })
+        return
+      }
+      let found: StoredStreamMsg | undefined
+      if (typeof parsed.seq === 'number') {
+        found = stream.messages.find((m) => m.seq === parsed.seq)
+      } else if (typeof parsed.last_by_subj === 'string') {
+        for (let i = stream.messages.length - 1; i >= 0; i--) {
+          if (stream.messages[i]?.subject === parsed.last_by_subj) {
+            found = stream.messages[i]
+            break
+          }
+        }
+      }
+      if (found === undefined) {
+        this.replyJson(reply, { error: { code: 404, err_code: 10037, description: 'no message found' } })
+        return
+      }
+      const msgObj: Record<string, unknown> = {
+        subject: found.subject,
+        seq: found.seq,
+        data: Buffer.from(found.data).toString('base64'),
+        time: found.time,
+      }
+      if (found.headers !== undefined) {
+        msgObj.hdrs = Buffer.from(found.headers.encode()).toString('base64')
+      }
+      this.replyJson(reply, { message: msgObj })
       return
     }
 
@@ -635,6 +788,9 @@ export class MockNatsServer {
     }
 
     if (subject.startsWith('$JS.API.DIRECT.GET.')) {
+      if (this.silentDirectGet) {
+        return
+      }
       const rest = subject.slice('$JS.API.DIRECT.GET.'.length)
       const dot = rest.indexOf('.')
       const streamName = dot === -1 ? rest : rest.slice(0, dot)
@@ -714,16 +870,32 @@ export class MockNatsServer {
       const streamName = parts[0] ?? ''
       const consumerName = parts[1] ?? `ephemeral_${Math.floor(this.randomFn() * 1_000_000)}`
       const filterSubjects: string[] = []
+      let deliverPolicy: string | undefined
+      let ackPolicy: string | undefined
+      let replayPolicy: string | undefined
+      let inactiveThreshold: number | undefined
+      let optStartSeq = 0
       const cfgRaw = parsed.config
       if (typeof cfgRaw === 'object' && cfgRaw !== null && !Array.isArray(cfgRaw)) {
         const entries = Object.entries(cfgRaw)
         for (let i = 0; i < entries.length; i++) {
           const pair = entries[i]
-          if (pair !== undefined && pair[0] === 'filter_subjects' && Array.isArray(pair[1])) {
+          if (pair === undefined) continue
+          if (pair[0] === 'filter_subjects' && Array.isArray(pair[1])) {
             for (let j = 0; j < pair[1].length; j++) {
               const f: unknown = pair[1][j]
               if (typeof f === 'string') filterSubjects.push(f)
             }
+          } else if (pair[0] === 'deliver_policy' && typeof pair[1] === 'string') {
+            deliverPolicy = pair[1]
+          } else if (pair[0] === 'ack_policy' && typeof pair[1] === 'string') {
+            ackPolicy = pair[1]
+          } else if (pair[0] === 'replay_policy' && typeof pair[1] === 'string') {
+            replayPolicy = pair[1]
+          } else if (pair[0] === 'inactive_threshold' && typeof pair[1] === 'number') {
+            inactiveThreshold = pair[1]
+          } else if (pair[0] === 'opt_start_seq' && typeof pair[1] === 'number') {
+            optStartSeq = pair[1]
           }
         }
       }
@@ -731,11 +903,16 @@ export class MockNatsServer {
         stream: streamName,
         name: consumerName,
         filterSubjects,
-        cursorSeq: 0,
+        deliverPolicy,
+        ackPolicy,
+        replayPolicy,
+        inactiveThreshold,
+        cursorSeq: optStartSeq > 0 ? optStartSeq - 1 : 0,
         consumerSeq: 0,
         deleted: false,
       }
       this.consumers.set(`${streamName}:${consumerName}`, consumer)
+      this.createdConsumers.push(`${streamName}:${consumerName}`)
       this.replyJson(reply, this.consumerInfoJson(consumer))
       return
     }
@@ -756,7 +933,9 @@ export class MockNatsServer {
       const key = `${parts[0] ?? ''}:${parts[1] ?? ''}`
       const consumer = this.consumers.get(key)
       if (consumer !== undefined) consumer.deleted = true
-      this.replyJson(reply, { success: this.consumers.delete(key) })
+      const deleted = this.consumers.delete(key)
+      if (deleted) this.deletedConsumers.push(key)
+      this.replyJson(reply, { success: deleted })
       return
     }
 
@@ -772,6 +951,15 @@ export class MockNatsServer {
         this.publishFromServer(reply, new Uint8Array(0), hdr)
         return
       }
+      if (this.injectNextPullHeartbeatLastConsumer !== undefined) {
+        const lastCons = this.injectNextPullHeartbeatLastConsumer
+        this.injectNextPullHeartbeatLastConsumer = undefined
+        const hdr = new MsgHeaders(100, 'Idle Heartbeat')
+        hdr.set('Nats-Last-Consumer', String(lastCons))
+        hdr.set('Nats-Last-Stream', String(stream.lastSeq))
+        this.publishFromServer(reply, new Uint8Array(0), hdr.encode())
+        return
+      }
       if (this.injectNextPull409LeadershipChange) {
         this.injectNextPull409LeadershipChange = false
         const hdr = new MsgHeaders(409, 'Leadership Change').encode()
@@ -779,8 +967,8 @@ export class MockNatsServer {
         return
       }
       const batch = typeof parsed.batch === 'number' ? parsed.batch : 1
-      let sent = 0
-      for (let i = 0; i < stream.messages.length && sent < batch; i++) {
+      const matching: StoredStreamMsg[] = []
+      for (let i = 0; i < stream.messages.length; i++) {
         const m = stream.messages[i]
         if (m === undefined || m.seq <= consumer.cursorSeq) continue
         if (
@@ -789,14 +977,20 @@ export class MockNatsServer {
         ) {
           continue
         }
+        matching.push(m)
+      }
+      const toSend = matching.slice(0, batch)
+      for (let i = 0; i < toSend.length; i++) {
+        const m = toSend[i]
+        if (m === undefined) continue
         consumer.cursorSeq = m.seq
         consumer.consumerSeq++
-        const ackReply = `$JS.ACK.${stream.name}.${consumer.name}.1.${m.seq}.${consumer.consumerSeq}.${BigInt(Date.now()) * 1_000_000n}.0`
+        const remainingPending = matching.length - (i + 1)
+        const ackReply = `$JS.ACK.${stream.name}.${consumer.name}.1.${m.seq}.${consumer.consumerSeq}.${BigInt(Date.now()) * 1_000_000n}.${remainingPending}`
         const rawHdr = m.headers !== undefined ? m.headers.encode() : undefined
-        this.publishFromServer(reply, m.data, rawHdr, ackReply)
-        sent++
+        this.publishFromServer(reply, m.data, rawHdr, ackReply, m.subject)
       }
-      if (sent === 0) {
+      if (toSend.length === 0) {
         const hdr = new MsgHeaders(408, 'Request Timeout').encode()
         this.publishFromServer(reply, new Uint8Array(0), hdr)
       }
@@ -823,7 +1017,19 @@ export class MockNatsServer {
 
   private streamInfoJson(stream: MockStream): Record<string, unknown> {
     return {
-      config: { name: stream.name, subjects: stream.subjects, allow_direct: true },
+      config: {
+        name: stream.name,
+        subjects: stream.subjects,
+        retention: stream.retention,
+        storage: stream.storage,
+        discard: stream.discard,
+        duplicate_window: stream.duplicateWindow,
+        allow_direct: true,
+        allow_rollup_hdrs: stream.allowRollupHdrs,
+        deny_delete: stream.denyDelete,
+        deny_purge: stream.denyPurge,
+        sealed: stream.sealed,
+      },
       state: {
         messages: stream.messages.length,
         bytes: stream.messages.reduce((acc, m) => acc + m.data.length, 0),
@@ -836,15 +1042,37 @@ export class MockNatsServer {
   }
 
   private consumerInfoJson(consumer: MockConsumer): Record<string, unknown> {
+    const stream = this.streams.get(consumer.stream)
+    let pending = 0
+    if (stream !== undefined) {
+      for (let i = 0; i < stream.messages.length; i++) {
+        const m = stream.messages[i]
+        if (m === undefined || m.seq <= consumer.cursorSeq) continue
+        if (
+          consumer.filterSubjects.length > 0 &&
+          !consumer.filterSubjects.some((f) => subjectMatches(f, m.subject))
+        ) {
+          continue
+        }
+        pending++
+      }
+    }
     return {
       stream_name: consumer.stream,
       name: consumer.name,
       created: new Date().toISOString(),
-      config: { durable_name: consumer.name, filter_subjects: consumer.filterSubjects },
+      config: {
+        durable_name: consumer.name,
+        deliver_policy: consumer.deliverPolicy,
+        ack_policy: consumer.ackPolicy,
+        replay_policy: consumer.replayPolicy,
+        inactive_threshold: consumer.inactiveThreshold,
+        filter_subjects: consumer.filterSubjects,
+      },
       num_ack_pending: 0,
       num_redelivered: 0,
       num_waiting: 0,
-      num_pending: 0,
+      num_pending: pending,
     }
   }
 }

@@ -65,6 +65,7 @@ export interface StreamConfig {
   readonly allow_atomic?: boolean
   readonly deny_delete?: boolean
   readonly deny_purge?: boolean
+  readonly sealed?: boolean
 }
 
 export interface StreamState {
@@ -138,6 +139,7 @@ export interface ConsumeOptions {
   readonly thresholdBytes?: number
   readonly idleHeartbeatMs?: number
   readonly signal?: AbortSignal
+  readonly onHeartbeat?: (headers: MsgHeaders) => void
 }
 
 export interface OrderedConsumerOptions {
@@ -147,6 +149,49 @@ export interface OrderedConsumerOptions {
   readonly optStartTime?: string
   readonly headersOnly?: boolean
   readonly maxResetAttempts?: number
+  readonly inactiveThresholdMs?: number
+  readonly onConsumerCreated?: (info: ConsumerInfo) => void
+}
+
+function parseRetention(val: string | undefined): 'limits' | 'interest' | 'workqueue' | undefined {
+  if (val === 'limits' || val === 'interest' || val === 'workqueue') return val
+  return undefined
+}
+
+function parseStorage(val: string | undefined): 'file' | 'memory' | undefined {
+  if (val === 'file' || val === 'memory') return val
+  return undefined
+}
+
+function parseDiscard(val: string | undefined): 'old' | 'new' | undefined {
+  if (val === 'old' || val === 'new') return val
+  return undefined
+}
+
+function parseDeliverPolicy(
+  val: string | undefined,
+): 'all' | 'last' | 'new' | 'by_start_sequence' | 'by_start_time' | 'last_per_subject' | undefined {
+  if (
+    val === 'all' ||
+    val === 'last' ||
+    val === 'new' ||
+    val === 'by_start_sequence' ||
+    val === 'by_start_time' ||
+    val === 'last_per_subject'
+  ) {
+    return val
+  }
+  return undefined
+}
+
+function parseAckPolicy(val: string | undefined): 'none' | 'all' | 'explicit' | undefined {
+  if (val === 'none' || val === 'all' || val === 'explicit') return val
+  return undefined
+}
+
+function parseReplayPolicy(val: string | undefined): 'instant' | 'original' | undefined {
+  if (val === 'instant' || val === 'original') return val
+  return undefined
 }
 
 export function resolveApiPrefix(opts?: JetStreamOptions): string {
@@ -197,14 +242,14 @@ export function parseBatchPubAck(text: string): BatchPubAck {
   const map = parseJsJsonResponse(text)
   const stream = readString(map, 'stream')
   const seq = readNumber(map, 'seq')
-  const batch = readNumber(map, 'batch')
-  if (stream === undefined || seq === undefined || batch === undefined) {
+  const batchSize = readNumber(map, 'count') ?? readNumber(map, 'batch')
+  if (stream === undefined || seq === undefined || batchSize === undefined) {
     throw new NatsJetStreamError(ERR_JETSTREAM_API, 500, 0, 'Malformed BatchPubAck response')
   }
   return {
     stream,
     seq,
-    batchSize: batch,
+    batchSize,
     domain: readString(map, 'domain'),
   }
 }
@@ -225,19 +270,24 @@ export function parseStreamInfoMap(map: Map<string, unknown>): StreamInfo {
     name,
     description: readString(cfgMap, 'description'),
     subjects: readStringArray(cfgMap, 'subjects'),
+    retention: parseRetention(readString(cfgMap, 'retention')),
     max_consumers: readNumber(cfgMap, 'max_consumers'),
     max_msgs: readNumber(cfgMap, 'max_msgs'),
     max_bytes: readNumber(cfgMap, 'max_bytes'),
     max_age: readNumber(cfgMap, 'max_age'),
     max_msgs_per_subject: readNumber(cfgMap, 'max_msgs_per_subject'),
     max_msg_size: readNumber(cfgMap, 'max_msg_size'),
+    storage: parseStorage(readString(cfgMap, 'storage')),
     num_replicas: readNumber(cfgMap, 'num_replicas'),
+    discard: parseDiscard(readString(cfgMap, 'discard')),
+    duplicate_window: readNumber(cfgMap, 'duplicate_window'),
     allow_direct: readBoolean(cfgMap, 'allow_direct'),
     allow_rollup_hdrs: readBoolean(cfgMap, 'allow_rollup_hdrs'),
     allow_msg_ttl: readBoolean(cfgMap, 'allow_msg_ttl'),
     allow_atomic: readBoolean(cfgMap, 'allow_atomic'),
     deny_delete: readBoolean(cfgMap, 'deny_delete'),
     deny_purge: readBoolean(cfgMap, 'deny_purge'),
+    sealed: readBoolean(cfgMap, 'sealed'),
   }
   const state: StreamState = {
     messages: readNumber(stateMap, 'messages') ?? 0,
@@ -269,12 +319,15 @@ export function parseConsumerInfoMap(map: Map<string, unknown>): ConsumerInfo {
     durable_name: readString(cfgMap, 'durable_name'),
     name: readString(cfgMap, 'name'),
     description: readString(cfgMap, 'description'),
+    deliver_policy: parseDeliverPolicy(readString(cfgMap, 'deliver_policy')),
     opt_start_seq: readNumber(cfgMap, 'opt_start_seq'),
     opt_start_time: readString(cfgMap, 'opt_start_time'),
+    ack_policy: parseAckPolicy(readString(cfgMap, 'ack_policy')),
     ack_wait: readNumber(cfgMap, 'ack_wait'),
     max_deliver: readNumber(cfgMap, 'max_deliver'),
     filter_subject: readString(cfgMap, 'filter_subject'),
     filter_subjects: readStringArray(cfgMap, 'filter_subjects'),
+    replay_policy: parseReplayPolicy(readString(cfgMap, 'replay_policy')),
     max_ack_pending: readNumber(cfgMap, 'max_ack_pending'),
     headers_only: readBoolean(cfgMap, 'headers_only'),
     max_waiting: readNumber(cfgMap, 'max_waiting'),
