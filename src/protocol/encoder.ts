@@ -32,19 +32,23 @@ export class WireEncoder {
     this.scratch = new Uint8Array(initialCapacity)
   }
 
-  private ensureScratch(minBytes: number): void {
+  private ensureScratch(minBytes: number, preserveBytes = 0): void {
     if (this.scratch.length >= minBytes) return
     let next = this.scratch.length
     while (next < minBytes) {
       next *= 2
     }
-    this.scratch = new Uint8Array(next)
+    const grown = new Uint8Array(next)
+    if (preserveBytes > 0) {
+      grown.set(this.scratch.subarray(0, preserveBytes))
+    }
+    this.scratch = grown
   }
 
   private writeUtf8At(offset: number, text: string): number {
     // Worst-case UTF-8 expansion is 3 bytes per UTF-16 code unit
     const worstCase = text.length * 3
-    this.ensureScratch(offset + worstCase)
+    this.ensureScratch(offset + worstCase, offset)
     const res = this.textEncoder.encodeInto(text, this.scratch.subarray(offset))
     return offset + (res.written ?? 0)
   }
@@ -107,7 +111,7 @@ export class WireEncoder {
         : `PUB ${subject} ${payload.length}\r\n`
     const ctrlEnd = this.writeUtf8At(0, ctrl)
     const total = ctrlEnd + payload.length + 2
-    this.ensureScratch(total)
+    this.ensureScratch(total, ctrlEnd)
     if (payload.length > 0) {
       this.scratch.set(payload, ctrlEnd)
     }
@@ -130,7 +134,7 @@ export class WireEncoder {
         : `HPUB ${subject} ${hdrBytes.length} ${totalLen}\r\n`
     const ctrlEnd = this.writeUtf8At(0, ctrl)
     const total = ctrlEnd + totalLen + 2
-    this.ensureScratch(total)
+    this.ensureScratch(total, ctrlEnd)
     this.scratch.set(hdrBytes, ctrlEnd)
     if (payload.length > 0) {
       this.scratch.set(payload, ctrlEnd + hdrBytes.length)

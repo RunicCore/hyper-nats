@@ -1,6 +1,7 @@
 import { createHash } from '#crypto'
 import { base64UrlEncode } from '../auth/nkeys.ts'
 import {
+  ERR_INVALID_CONFIG,
   ERR_OBJECT_NOT_FOUND,
   NatsObjectError,
   NatsObjectIntegrityError,
@@ -17,12 +18,13 @@ import {
   readNumber,
   readObjectMap,
   readString,
-  readStringRecord,
 } from '../protocol/json.ts'
 import { validateKvBucket } from '../protocol/scanner.ts'
 
 const DEFAULT_CHUNK_SIZE = 131_072 // 128 KiB
 const MAX_LINK_HOPS = 8
+
+export type ObjectHeaders = Readonly<Record<string, readonly string[]>>
 
 export interface ObjectLink {
   readonly bucket: string
@@ -37,7 +39,7 @@ export interface ObjectMetaOptions {
 export interface ObjectMeta {
   readonly name: string
   readonly description?: string
-  readonly headers?: ReadonlyMap<string, string>
+  readonly headers?: ObjectHeaders
   readonly options?: ObjectMetaOptions
 }
 
@@ -45,6 +47,7 @@ export interface ObjectInfo {
   readonly bucket: string
   readonly name: string
   readonly description?: string
+  readonly headers?: ObjectHeaders
   readonly nuid: string
   readonly size: number
   readonly chunks: number
@@ -75,6 +78,28 @@ function normalizeSha256Digest(digest: string): string {
   return raw
 }
 
+function parseObjectHeaders(map: Map<string, unknown>): ObjectHeaders | undefined {
+  const hdrsMap = readObjectMap(map, 'headers')
+  if (hdrsMap === undefined) return undefined
+  const out: Record<string, readonly string[]> = {}
+  let count = 0
+  for (const [k, v] of hdrsMap.entries()) {
+    if (Array.isArray(v)) {
+      const vals: string[] = []
+      for (let i = 0; i < v.length; i++) {
+        const item: unknown = v[i]
+        if (typeof item === 'string') vals.push(item)
+      }
+      out[k] = vals
+      count++
+    } else if (typeof v === 'string') {
+      out[k] = [v]
+      count++
+    }
+  }
+  return count > 0 ? out : undefined
+}
+
 function parseObjectInfoStrict(bucket: string, text: string): ObjectInfo | null {
   const map = parseJsonObject(text)
   if (map === null) return null
@@ -97,12 +122,12 @@ function parseObjectInfoStrict(bucket: string, text: string): ObjectInfo | null 
       max_chunk_size: readNumber(optsMap, 'max_chunk_size'),
     }
   }
-  const hdrs = readStringRecord(map, 'headers')
-  void hdrs
+  const hdrs = parseObjectHeaders(map)
   return {
     bucket: readString(map, 'bucket') ?? bucket,
     name,
     description: readString(map, 'description'),
+    headers: hdrs,
     nuid,
     size: readNumber(map, 'size') ?? 0,
     chunks: readNumber(map, 'chunks') ?? 0,
@@ -133,6 +158,21 @@ export class ObjectStore {
     return `$O.${this.bucket}.C.${nuid}`
   }
 
+  /**
+   * Reads object metadata without dereferencing links.
+   */
+  async rawInfo(name: string, includeDeleted = false): Promise<ObjectInfo | null> {
+    const dm = await this.js.directGet(this.streamName, {
+      last_by_subj: this.metaSubject(name),
+    })
+    if (dm === null) return null
+    const text = new TextDecoder('utf-8', { fatal: false, ignoreBOM: false }).decode(dm.data)
+    const parsed = parseObjectInfoStrict(this.bucket, text)
+    if (parsed === null) return null
+    if (parsed.deleted && !includeDeleted) return null
+    return parsed
+  }
+
   async info(name: string, includeDeleted = false): Promise<ObjectInfo | null> {
     return this.resolveInfo(name, includeDeleted, 0)
   }
@@ -148,14 +188,8 @@ export class ObjectStore {
         `Object link cycle detected for "${name}" (exceeded ${MAX_LINK_HOPS} hops)`,
       )
     }
-    const dm = await this.js.directGet(this.streamName, {
-      last_by_subj: this.metaSubject(name),
-    })
-    if (dm === null) return null
-    const text = new TextDecoder('utf-8', { fatal: false, ignoreBOM: false }).decode(dm.data)
-    const parsed = parseObjectInfoStrict(this.bucket, text)
+    const parsed = await this.rawInfo(name, includeDeleted)
     if (parsed === null) return null
-    if (parsed.deleted && !includeDeleted) return null
     const link = parsed.options?.link
     if (link !== undefined && link.name !== undefined) {
       const targetStore =
@@ -169,7 +203,7 @@ export class ObjectStore {
     meta: ObjectMeta,
     data: Uint8Array | AsyncIterable<Uint8Array>,
   ): Promise<ObjectInfo> {
-    const existing = await this.info(meta.name, false)
+    const existing = await this.rawInfo(meta.name, false)
     const nuid = this.js.connection.nextNuid()
     const chunkSize = meta.options?.max_chunk_size ?? DEFAULT_CHUNK_SIZE
     const hash = createHash('sha256')
@@ -213,6 +247,7 @@ export class ObjectStore {
         bucket: this.bucket,
         name: meta.name,
         description: meta.description,
+        headers: meta.headers,
         nuid,
         size: totalSize,
         chunks: chunkCount,
@@ -228,8 +263,13 @@ export class ObjectStore {
         headers: hdrs,
       })
 
-      // Purge old chunks on overwrite
-      if (existing !== null && existing.chunks > 0 && existing.nuid !== nuid) {
+      // Purge old chunks ONLY when replacing a real object (never a link)
+      if (
+        existing !== null &&
+        existing.options?.link === undefined &&
+        existing.chunks > 0 &&
+        existing.nuid !== nuid
+      ) {
         await this.js.manager.streams.purge(this.streamName, {
           filter: this.chunkSubject(existing.nuid),
         })
@@ -289,6 +329,14 @@ export class ObjectStore {
       if (received >= info.chunks) break
     }
 
+    if (received !== info.chunks) {
+      throw new NatsObjectIntegrityError(
+        String(info.chunks),
+        String(received),
+        `Object "${name}" chunk count mismatch: expected ${info.chunks}, received ${received}`,
+      )
+    }
+
     const digestBytes = hash.digest()
     const digestArr = new Uint8Array(digestBytes.length)
     digestArr.set(digestBytes)
@@ -318,7 +366,7 @@ export class ObjectStore {
   }
 
   async delete(name: string): Promise<void> {
-    const existing = await this.info(name, false)
+    const existing = await this.rawInfo(name, false)
     if (existing === null) {
       throw new NatsObjectError(
         ERR_OBJECT_NOT_FOUND,
@@ -327,7 +375,7 @@ export class ObjectStore {
     }
     const tombstone: ObjectInfo = {
       bucket: this.bucket,
-      name: existing.name,
+      name,
       description: existing.description,
       nuid: existing.nuid,
       size: 0,
@@ -341,7 +389,7 @@ export class ObjectStore {
     await this.js.publish(this.metaSubject(name), JSON.stringify(tombstone), {
       headers: hdrs,
     })
-    if (existing.chunks > 0) {
+    if (existing.options?.link === undefined && existing.chunks > 0) {
       await this.js.manager.streams.purge(this.streamName, {
         filter: this.chunkSubject(existing.nuid),
       })
@@ -363,6 +411,18 @@ export class ObjectStore {
   }
 
   async addLink(name: string, target: ObjectInfo): Promise<ObjectInfo> {
+    if (target.deleted) {
+      throw new NatsObjectError(
+        ERR_OBJECT_NOT_FOUND,
+        `Cannot link "${name}" to deleted object "${target.name}"`,
+      )
+    }
+    if (target.options?.link !== undefined) {
+      throw new NatsObjectError(
+        ERR_INVALID_CONFIG,
+        `Cannot link "${name}" to another link "${target.name}"`,
+      )
+    }
     const info: ObjectInfo = {
       bucket: this.bucket,
       name,
@@ -401,6 +461,17 @@ export class ObjectStore {
     hdrs.set('Nats-Rollup', 'sub')
     await this.js.publish(this.metaSubject(name), JSON.stringify(info), { headers: hdrs })
     return info
+  }
+
+  async seal(): Promise<StreamInfo> {
+    const current = await this.status()
+    return this.js.manager.streams.update(this.streamName, {
+      ...current.config,
+      sealed: true,
+      deny_delete: true,
+      deny_purge: true,
+      allow_rollup_hdrs: false,
+    })
   }
 
   status(): Promise<StreamInfo> {

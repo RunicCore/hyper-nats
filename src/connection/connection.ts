@@ -10,11 +10,13 @@ import {
   parseServerInfo,
   parseServerUrl,
   type ServerInfo,
+  validateTlsConfig,
 } from '../config.ts'
 import {
   ERR_ABORTED,
   ERR_AUTH_FAILED,
   ERR_CONNECT_FAILED,
+  ERR_CONNECT_TIMEOUT,
   ERR_DISCONNECTED,
   ERR_DRAINING_OR_CLOSED,
   ERR_MAX_PAYLOAD,
@@ -52,7 +54,7 @@ import {
 import { createDefaultTransport } from './transport.ts'
 
 const CLIENT_LANG = 'hyper-nats'
-const CLIENT_VERSION = '0.0.0'
+const CLIENT_VERSION = '0.1.0'
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 const DEFAULT_PING_INTERVAL_MS = 120_000
 const DEFAULT_MAX_PINGS_OUT = 2
@@ -155,7 +157,13 @@ export class NatsConnection {
   private muxInboxPrefix: string | undefined
   private muxSub: CallbackSubscription | undefined
   private cachedNkey: NKeyPair | undefined
+  private seedUsesTls: boolean
+  private seedUser: string | undefined
+  private seedPass: string | undefined
+  private seedToken: string | undefined
 
+  private initialConnectDone: boolean
+  private _connectEpoch: number
   private connected: boolean
   private reconnecting: boolean
   private draining: boolean
@@ -168,9 +176,14 @@ export class NatsConnection {
   private pingsOut: number
   private handshakeInfoResolve: ((info: ServerInfo) => void) | undefined
   private handshakeInfoReject: ((err: Error) => void) | undefined
+  private handshakePongResolve: (() => void) | undefined
+  private handshakePongReject: ((err: Error) => void) | undefined
   private handshakeErrReject: ((err: Error) => void) | undefined
 
   private constructor(opts: NatsConnectionOptions) {
+    if (opts.tls !== undefined) {
+      validateTlsConfig(opts.tls)
+    }
     this.opts = opts
     this.transportFactory = opts.transportFactory ?? createDefaultTransport
     this.randomFn = opts.randomFn ?? Math.random
@@ -194,7 +207,13 @@ export class NatsConnection {
     this.muxInboxPrefix = undefined
     this.muxSub = undefined
     this.cachedNkey = undefined
+    this.seedUsesTls = false
+    this.seedUser = undefined
+    this.seedPass = undefined
+    this.seedToken = undefined
 
+    this.initialConnectDone = false
+    this._connectEpoch = 0
     this.connected = false
     this.reconnecting = false
     this.draining = false
@@ -207,6 +226,8 @@ export class NatsConnection {
     this.pingsOut = 0
     this.handshakeInfoResolve = undefined
     this.handshakeInfoReject = undefined
+    this.handshakePongResolve = undefined
+    this.handshakePongReject = undefined
     this.handshakeErrReject = undefined
 
     this.parser = new NatsParser({
@@ -243,6 +264,16 @@ export class NatsConnection {
       const s = list[i]
       if (s === undefined) continue
       const parsed = parseServerUrl(s)
+      if (parsed.scheme === 'tls') {
+        this.seedUsesTls = true
+      }
+      if (this.seedUser === undefined && parsed.user !== undefined) {
+        this.seedUser = parsed.user
+        this.seedPass = parsed.pass
+      }
+      if (this.seedToken === undefined && parsed.token !== undefined) {
+        this.seedToken = parsed.token
+      }
       const key = `${parsed.host}:${parsed.port}`
       if (!this.serverPoolKeys.has(key)) {
         this.serverPoolKeys.add(key)
@@ -287,6 +318,7 @@ export class NatsConnection {
       this.serverIndex = i
       try {
         await this.dialAndHandshake(url, false)
+        this.initialConnectDone = true
         return
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err))
@@ -316,8 +348,8 @@ export class NatsConnection {
         this.handshakeInfoReject = undefined
         reject(
           new NatsTimeoutError(
-            ERR_REQUEST_TIMEOUT,
-            `Timed out waiting for server INFO from ${url.host}:${url.port}`,
+            ERR_CONNECT_TIMEOUT,
+            `Timed out waiting for server INFO from ${url.host}:${url.port} after ${connectTimeoutMs}ms`,
           ),
         )
       }, connectTimeoutMs)
@@ -335,16 +367,27 @@ export class NatsConnection {
       }
     })
 
-    transport.onData((chunk) => this.onSocketData(chunk))
-    transport.onError((err) => this.onSocketError(err))
-    transport.onClose((hadError) => this.onSocketClose(hadError))
+    transport.onData((chunk) => {
+      if (this.transport !== transport) return
+      this.onSocketData(chunk)
+    })
+    transport.onError((err) => {
+      if (this.transport !== transport) return
+      this.onSocketError(err)
+    })
+    transport.onClose((hadError) => {
+      if (this.transport !== transport) return
+      this.onSocketClose(hadError)
+    })
 
     let info: ServerInfo
     try {
       info = await infoPromise
     } catch (err) {
+      if (this.transport === transport) {
+        this.transport = undefined
+      }
       transport.destroy()
-      this.transport = undefined
       throw err
     }
 
@@ -353,8 +396,8 @@ export class NatsConnection {
     const serverSupportsTls = serverRequiresTls || info.tls_available === true
     if (tlsConfig.mode === 'off') {
       if (serverRequiresTls) {
+        if (this.transport === transport) this.transport = undefined
         transport.destroy()
-        this.transport = undefined
         throw new NatsConnectionError(
           ERR_TLS,
           'Server requires TLS, but client TLS mode is "off"',
@@ -362,8 +405,8 @@ export class NatsConnection {
       }
     } else if (tlsConfig.mode === 'starttls') {
       if (!serverSupportsTls) {
+        if (this.transport === transport) this.transport = undefined
         transport.destroy()
-        this.transport = undefined
         throw new NatsConnectionError(
           ERR_TLS,
           'Client requires STARTTLS, but server does not advertise TLS support',
@@ -371,20 +414,20 @@ export class NatsConnection {
       }
       if (transport.upgradeTls !== undefined) {
         try {
-          await transport.upgradeTls(tlsConfig, url.host)
+          await transport.upgradeTls(tlsConfig, url.host, connectTimeoutMs)
         } catch (err) {
+          if (this.transport === transport) this.transport = undefined
           transport.destroy()
-          this.transport = undefined
           throw err
         }
       }
     } else if (tlsConfig.mode === 'auto' && serverRequiresTls) {
       if (transport.upgradeTls !== undefined) {
         try {
-          await transport.upgradeTls(tlsConfig, url.host)
+          await transport.upgradeTls(tlsConfig, url.host, connectTimeoutMs)
         } catch (err) {
+          if (this.transport === transport) this.transport = undefined
           transport.destroy()
-          this.transport = undefined
           throw err
         }
       }
@@ -395,35 +438,35 @@ export class NatsConnection {
     const connectFrame = this.encoder.encodeConnect(connectPayload)
     const pingFrame = this.encoder.encodePing()
 
-    // Wait for initial PONG or handshake -ERR
+    // Dedicated handshake PONG slot separate from post-handshake pendingPongs
     const pongPromise = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const clearHandshake = (): void => {
+        clearTimeout(timer)
+        this.handshakePongResolve = undefined
+        this.handshakePongReject = undefined
         this.handshakeErrReject = undefined
+      }
+      const timer = setTimeout(() => {
+        clearHandshake()
         reject(
           new NatsTimeoutError(
-            ERR_REQUEST_TIMEOUT,
-            `Timed out waiting for CONNECT PONG from ${url.host}:${url.port}`,
+            ERR_CONNECT_TIMEOUT,
+            `Timed out waiting for CONNECT PONG from ${url.host}:${url.port} after ${connectTimeoutMs}ms`,
           ),
         )
       }, connectTimeoutMs)
       this.handshakeErrReject = (err: Error) => {
-        clearTimeout(timer)
-        this.handshakeErrReject = undefined
+        clearHandshake()
         reject(err)
       }
-      this.pendingPongs.push({
-        resolve: () => {
-          clearTimeout(timer)
-          this.handshakeErrReject = undefined
-          resolve()
-        },
-        reject: (err: Error) => {
-          clearTimeout(timer)
-          this.handshakeErrReject = undefined
-          reject(err)
-        },
-        timer,
-      })
+      this.handshakePongResolve = () => {
+        clearHandshake()
+        resolve()
+      }
+      this.handshakePongReject = (err: Error) => {
+        clearHandshake()
+        reject(err)
+      }
     })
 
     this.writeRawFrames(transport, [connectFrame, pingFrame])
@@ -431,12 +474,15 @@ export class NatsConnection {
     try {
       await pongPromise
     } catch (err) {
+      if (this.transport === transport) {
+        this.transport = undefined
+      }
       transport.destroy()
-      this.transport = undefined
       throw err
     }
 
     this.connected = true
+    this._connectEpoch++
     this.pingsOut = 0
     this.startPingTimer()
 
@@ -473,13 +519,15 @@ export class NatsConnection {
         sig = kp.signNonceBase64Url(info.nonce)
       }
     } else if (auth.kind === 'jwt') {
-      jwt = typeof auth.jwt === 'function' ? await auth.jwt() : auth.jwt
+      const jwtVal = auth.jwt
+      jwt = typeof jwtVal === 'function' ? await jwtVal() : jwtVal
       const kp = this.getOrCreateNKey(auth.seed)
       if (info.nonce !== undefined && info.nonce.length > 0) {
         sig = kp.signNonceBase64Url(info.nonce)
       }
     } else if (auth.kind === 'creds') {
-      const rawCreds = typeof auth.creds === 'function' ? await auth.creds() : auth.creds
+      const credsVal = auth.creds
+      const rawCreds = typeof credsVal === 'function' ? await credsVal() : credsVal
       const parsed = parseCreds(rawCreds)
       jwt = parsed.jwt
       const kp = NKeyPair.fromSeed(parsed.seed)
@@ -585,6 +633,16 @@ export class NatsConnection {
     this.reconnectBufBytes += frame.length
   }
 
+  private rejectHandshake(err: Error): void {
+    if (this.handshakeInfoReject !== undefined) {
+      this.handshakeInfoReject(err)
+    } else if (this.handshakeErrReject !== undefined) {
+      this.handshakeErrReject(err)
+    } else if (this.handshakePongReject !== undefined) {
+      this.handshakePongReject(err)
+    }
+  }
+
   private onSocketData(chunk: Uint8Array): void {
     try {
       this.parser.feed(chunk)
@@ -598,11 +656,7 @@ export class NatsConnection {
               true,
               { cause: err },
             )
-      if (this.handshakeInfoReject !== undefined) {
-        this.handshakeInfoReject(protoErr)
-      } else if (this.handshakeErrReject !== undefined) {
-        this.handshakeErrReject(protoErr)
-      }
+      this.rejectHandshake(protoErr)
       this.emitStatus({ kind: 'error', error: protoErr })
       this.handleTransportDisconnect(protoErr)
     }
@@ -613,23 +667,13 @@ export class NatsConnection {
       err instanceof NatsError
         ? err
         : new NatsConnectionError(ERR_DISCONNECTED, err.message, { cause: err })
-    if (this.handshakeInfoReject !== undefined) {
-      this.handshakeInfoReject(connErr)
-    } else if (this.handshakeErrReject !== undefined) {
-      this.handshakeErrReject(connErr)
-    }
+    this.rejectHandshake(connErr)
   }
 
   private onSocketClose(_hadError: boolean): void {
-    if (this.handshakeInfoReject !== undefined) {
-      this.handshakeInfoReject(
-        new NatsConnectionError(ERR_DISCONNECTED, 'Socket closed during handshake'),
-      )
-    } else if (this.handshakeErrReject !== undefined) {
-      this.handshakeErrReject(
-        new NatsConnectionError(ERR_DISCONNECTED, 'Socket closed during CONNECT handshake'),
-      )
-    }
+    this.rejectHandshake(
+      new NatsConnectionError(ERR_DISCONNECTED, 'Socket closed during handshake'),
+    )
     this.handleTransportDisconnect(
       new NatsConnectionError(ERR_DISCONNECTED, 'Connection closed by server'),
     )
@@ -640,18 +684,34 @@ export class NatsConnection {
     this.serverInfo = info
     this.parser.setMaxPayload(info.max_payload)
 
-    // Merge discovered connect_urls
+    // Merge discovered connect_urls, inheriting TLS scheme & seed credentials for bare host:port entries
     if (info.connect_urls !== undefined && info.connect_urls.length > 0) {
       const added: string[] = []
       for (let i = 0; i < info.connect_urls.length; i++) {
         const rawUrl = info.connect_urls[i]
         if (rawUrl === undefined) continue
         try {
-          const parsed = parseServerUrl(rawUrl)
-          const key = `${parsed.host}:${parsed.port}`
+          const trimmed = rawUrl.trim()
+          const hasExplicitScheme = trimmed.indexOf('://') !== -1
+          const hasExplicitCreds = trimmed.indexOf('@') !== -1
+          const parsed = parseServerUrl(trimmed)
+          const inheritedScheme: 'nats' | 'tls' =
+            !hasExplicitScheme && (this.seedUsesTls || this.currentUrl?.scheme === 'tls')
+              ? 'tls'
+              : parsed.scheme
+          const normalized: ParsedServerUrl = {
+            scheme: inheritedScheme,
+            host: parsed.host,
+            port: parsed.port,
+            user: hasExplicitCreds ? parsed.user : (parsed.user ?? this.currentUrl?.user ?? this.seedUser),
+            pass: hasExplicitCreds ? parsed.pass : (parsed.pass ?? this.currentUrl?.pass ?? this.seedPass),
+            token: hasExplicitCreds ? parsed.token : (parsed.token ?? this.currentUrl?.token ?? this.seedToken),
+            raw: parsed.raw,
+          }
+          const key = `${normalized.host}:${normalized.port}`
           if (!this.serverPoolKeys.has(key)) {
             this.serverPoolKeys.add(key)
-            this.serverPool.push(parsed)
+            this.serverPool.push(normalized)
             added.push(key)
           }
         } catch {
@@ -708,6 +768,11 @@ export class NatsConnection {
 
   private handlePong(): void {
     this.pingsOut = 0
+    if (this.handshakePongResolve !== undefined) {
+      const fn = this.handshakePongResolve
+      fn()
+      return
+    }
     const pending = this.pendingPongs.shift()
     if (pending !== undefined) {
       if (pending.timer !== undefined) {
@@ -767,12 +832,15 @@ export class NatsConnection {
     const wasConnected = this.connected
     this.connected = false
     this.stopPingTimer()
+    this.parser.reset()
 
     if (this.transport !== undefined) {
       const t = this.transport
       this.transport = undefined
       t.destroy()
     }
+
+    this.rejectHandshake(reason)
 
     // Fail pending pongs
     while (this.pendingPongs.length > 0) {
@@ -781,6 +849,11 @@ export class NatsConnection {
         if (p.timer !== undefined) clearTimeout(p.timer)
         p.reject(reason)
       }
+    }
+
+    // Never spawn reconnect loop or finalizeClosed while connectInitial() is still iterating seeds
+    if (!this.initialConnectDone) {
+      return
     }
 
     if (wasConnected && this.currentUrl !== undefined) {
@@ -883,6 +956,14 @@ export class NatsConnection {
     }
   }
 
+  get connectEpoch(): number {
+    return this._connectEpoch
+  }
+
+  isConnected(): boolean {
+    return this.connected && !this.closed
+  }
+
   isClosed(): boolean {
     return this.closed
   }
@@ -967,7 +1048,7 @@ export class NatsConnection {
         if (maxMsgs === undefined) {
           this.subs.delete(sid)
         }
-        if (!this.closed && !this.closing) {
+        if (this.connected && !this.closed && !this.closing) {
           const frame = this.encoder.encodeUnsub(sid, maxMsgs)
           try {
             this.sendFrame(frame)
@@ -995,9 +1076,11 @@ export class NatsConnection {
     this.nextSid++
     const sub = new AsyncSubscription(sid, subject, opts, this.createSubHooks())
     this.subs.set(sid, sub)
-    this.sendFrame(this.encoder.encodeSub(subject, sid, opts.queue))
-    if (opts.max !== undefined && opts.max > 0) {
-      this.sendFrame(this.encoder.encodeUnsub(sid, opts.max))
+    if (this.connected) {
+      this.sendFrame(this.encoder.encodeSub(subject, sid, opts.queue))
+      if (opts.max !== undefined && opts.max > 0) {
+        this.sendFrame(this.encoder.encodeUnsub(sid, opts.max))
+      }
     }
     return sub
   }
@@ -1034,9 +1117,11 @@ export class NatsConnection {
       },
     )
     this.subs.set(sid, sub)
-    this.sendFrame(this.encoder.encodeSub(subject, sid, opts.queue))
-    if (opts.max !== undefined && opts.max > 0) {
-      this.sendFrame(this.encoder.encodeUnsub(sid, opts.max))
+    if (this.connected) {
+      this.sendFrame(this.encoder.encodeSub(subject, sid, opts.queue))
+      if (opts.max !== undefined && opts.max > 0) {
+        this.sendFrame(this.encoder.encodeUnsub(sid, opts.max))
+      }
     }
     return sub
   }

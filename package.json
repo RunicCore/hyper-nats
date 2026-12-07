@@ -1,14 +1,42 @@
 {
   "name": "hyper-nats",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "Full-featured strict TypeScript NATS, JetStream, KV, Object Store & Services client for HyperTS and Node.js",
+  "license": "MIT",
+  "author": "ExprtLabs",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RunicCore/hyper-nats.git"
+  },
+  "homepage": "https://github.com/RunicCore/hyper-nats#readme",
+  "bugs": {
+    "url": "https://github.com/RunicCore/hyper-nats/issues"
+  },
+  "keywords": [
+    "nats",
+    "jetstream",
+    "kv",
+    "object-store",
+    "microservices",
+    "pubsub",
+    "typescript",
+    "hyperts",
+    "nodejs"
+  ],
   "type": "module",
+  "sideEffects": [
+    "./dist/di.js",
+    "./src/di.ts"
+  ],
   "files": [
     "dist",
     "src",
     "README.md",
-    "API.md"
+    "API.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -38,15 +66,18 @@
     },
     "./realms": {
       "native": "./src/realms.ts",
-      "default": "./src/realms.ts"
+      "types": "./dist/realms.d.ts",
+      "default": "./dist/realms.js"
     },
     "./di": {
       "native": "./src/di.ts",
-      "default": "./src/di.ts"
+      "types": "./dist/di.d.ts",
+      "default": "./dist/di.js"
     },
     "./schema": {
       "native": "./src/schema.ts",
-      "default": "./src/schema.ts"
+      "types": "./dist/schema.d.ts",
+      "default": "./dist/schema.js"
     }
   },
   "imports": {
@@ -62,10 +93,6 @@
       "native": "@hyperts/sys/crypto",
       "default": "./src/sys/node-crypto.js"
     },
-    "#buffer": {
-      "native": "@hyperts/sys/buffer",
-      "default": "./src/sys/node-buffer.js"
-    },
     "#simd": {
       "native": "@hyperts/simd",
       "default": "./src/sys/node-simd.js"
@@ -75,19 +102,22 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build:core": "tsc -p tsconfig.build.core.json && node scripts/fix-dts-extensions.mjs",
+    "build": "tsc -p tsconfig.build.json && node scripts/fix-dts-extensions.mjs",
     "prepublishOnly": "npm run build",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "test": "node --test \"test/unit/**/*.test.ts\"",
     "test:conformance": "node --test \"test/conformance/ed25519-nkeys.test.ts\" \"test/conformance/protocol-headers.test.ts\"",
-    "test:integration": "node --test \"test/integration/**/*.test.ts\""
+    "test:integration": "node --test \"test/integration/**/*.test.ts\"",
+    "verify:pack": "bash test/packaging/verify-pack.sh"
   },
   "peerDependencies": {
     "@hyperts/di": ">=0.0.0",
     "@hyperts/schema": ">=0.0.0",
     "@hyperts/simd": ">=0.0.0",
     "@hyperts/sys": ">=0.0.0",
-    "@hyperts/threads": ">=0.0.0"
+    "@hyperts/threads": ">=0.0.0",
+    "@types/node": ">=22.0.0"
   },
   "peerDependenciesMeta": {
     "@hyperts/di": {
@@ -104,14 +134,18 @@
     },
     "@hyperts/threads": {
       "optional": true
+    },
+    "@types/node": {
+      "optional": true
     }
   },
   "devDependencies": {
-    "@hyperts/compiler": "file:../hyperts/packages/compiler",
-    "@hyperts/di": "file:../hyperts/packages/di",
-    "@hyperts/schema": "file:../hyperts/packages/schema",
-    "@hyperts/sys": "file:../hyperts/packages/sys",
-    "@hyperts/threads": "file:../hyperts/packages/threads",
+    "@hyperts/compiler": ">=0.0.0",
+    "@hyperts/di": ">=0.0.0",
+    "@hyperts/schema": ">=0.0.0",
+    "@hyperts/simd": ">=0.0.0",
+    "@hyperts/sys": ">=0.0.0",
+    "@hyperts/threads": ">=0.0.0",
     "@types/node": "24.19.2",
     "typescript": "7.1.0-beta"
   }

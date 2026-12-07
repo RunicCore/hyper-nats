@@ -1,6 +1,11 @@
 import { U8x16 } from '#simd'
 import { ERR_INVALID_SYNTAX, NatsProtocolError } from '../errors.ts'
-import { validateHeaderKey, validateHeaderValue } from './scanner.ts'
+import {
+  isValidHeaderKey,
+  isValidHeaderValue,
+  validateHeaderKey,
+  validateHeaderValue,
+} from './scanner.ts'
 
 export type Utf8Decoder = InstanceType<typeof TextDecoder>
 
@@ -16,12 +21,36 @@ interface HeaderEntry {
   readonly values: string[]
 }
 
+function validateStatusAndDescription(
+  status: number | undefined,
+  description: string | undefined,
+  fatal: boolean,
+): void {
+  if (status !== undefined) {
+    if (!Number.isInteger(status) || status < 100 || status > 999) {
+      throw new NatsProtocolError(
+        ERR_INVALID_SYNTAX,
+        `Invalid NATS/1.0 status code: ${String(status)} (expected integer 100..999)`,
+        fatal,
+      )
+    }
+  }
+  if (description !== undefined && !isValidHeaderValue(description)) {
+    throw new NatsProtocolError(
+      ERR_INVALID_SYNTAX,
+      'Invalid NATS/1.0 status description: contains CR or LF',
+      fatal,
+    )
+  }
+}
+
 export class MsgHeaders {
   private readonly map: Map<string, HeaderEntry>
   status: number | undefined
   description: string | undefined
 
   constructor(status?: number, description?: string) {
+    validateStatusAndDescription(status, description, false)
     this.map = new Map<string, HeaderEntry>()
     this.status = status
     this.description = description
@@ -87,6 +116,7 @@ export class MsgHeaders {
   }
 
   encodeToString(): string {
+    validateStatusAndDescription(this.status, this.description, false)
     let out = NATS_HEADER_PREFIX
     if (this.status !== undefined) {
       out += ` ${this.status}`
@@ -182,7 +212,7 @@ export function decodeHeaders(
       digits++
       linePos++
     }
-    if (digits !== 3) {
+    if (digits !== 3 || code < 100 || code > 999) {
       throw new NatsProtocolError(ERR_INVALID_SYNTAX, 'Invalid NATS/1.0 status code', true)
     }
     hdrs.status = code
@@ -190,7 +220,15 @@ export function decodeHeaders(
       linePos++
     }
     if (linePos < firstCr) {
-      hdrs.description = decoder.decode(buf.subarray(linePos, firstCr))
+      const desc = decoder.decode(buf.subarray(linePos, firstCr))
+      if (!isValidHeaderValue(desc)) {
+        throw new NatsProtocolError(
+          ERR_INVALID_SYNTAX,
+          'Invalid NATS/1.0 status description on wire',
+          true,
+        )
+      }
+      hdrs.description = desc
     }
   }
 
@@ -210,6 +248,9 @@ export function decodeHeaders(
       throw new NatsProtocolError(ERR_INVALID_SYNTAX, 'Malformed NATS/1.0 header line (missing colon)', true)
     }
     const key = decodeAsciiRange(buf, pos, colon)
+    if (!isValidHeaderKey(key)) {
+      throw new NatsProtocolError(ERR_INVALID_SYNTAX, `Invalid NATS/1.0 header key on wire: "${key}"`, true)
+    }
     let valStart = colon + 1
     while (valStart < cr && (buf[valStart] === SPACE || buf[valStart] === TAB)) {
       valStart++
@@ -219,6 +260,9 @@ export function decodeHeaders(
       valEnd--
     }
     const val = valStart < valEnd ? decoder.decode(buf.subarray(valStart, valEnd)) : ''
+    if (!isValidHeaderValue(val)) {
+      throw new NatsProtocolError(ERR_INVALID_SYNTAX, 'Invalid NATS/1.0 header value on wire', true)
+    }
     hdrs.append(key, val)
     pos = cr + 2
   }

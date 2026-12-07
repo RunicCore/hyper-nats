@@ -5,13 +5,52 @@ import {
   type NatsConnection,
   type NatsConnectionOptions,
   type NatsTlsConfig,
+  type NatsTlsVerification,
 } from './index.ts'
+
+export type RealmNatsAuthConfig =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'token'; readonly token: string }
+  | { readonly kind: 'userpass'; readonly user: string; readonly pass: string }
+  | { readonly kind: 'nkey'; readonly seed: string }
+  | { readonly kind: 'jwt'; readonly jwt: string; readonly seed: string }
+  | { readonly kind: 'creds'; readonly creds: string }
+
+export type RealmNatsTlsConfig =
+  | { readonly mode: 'off' }
+  | {
+      readonly mode: 'auto'
+      readonly ca?: string
+      readonly cert?: string
+      readonly key?: string
+      readonly servername?: string
+      readonly verification?: NatsTlsVerification
+      readonly rejectUnauthorized?: boolean
+    }
+  | {
+      readonly mode: 'starttls'
+      readonly ca?: string
+      readonly cert?: string
+      readonly key?: string
+      readonly servername?: string
+      readonly verification?: NatsTlsVerification
+      readonly rejectUnauthorized?: boolean
+    }
+  | {
+      readonly mode: 'tls-first'
+      readonly ca?: string
+      readonly cert?: string
+      readonly key?: string
+      readonly servername?: string
+      readonly verification?: NatsTlsVerification
+      readonly rejectUnauthorized?: boolean
+    }
 
 export interface RealmNatsConfig {
   readonly servers: readonly string[]
   readonly name?: string
-  readonly tls?: NatsTlsConfig
-  readonly auth?: NatsAuthConfig
+  readonly tls?: RealmNatsTlsConfig
+  readonly auth?: RealmNatsAuthConfig
   readonly reconnect?: boolean
   readonly maxReconnectAttempts?: number
   readonly reconnectTimeWaitMs?: number
@@ -38,11 +77,79 @@ export class NatsRealmHandle {
 
   private toOptions(): NatsConnectionOptions {
     const cfg = this.config
+    let servers: string | string[] | undefined
+    if (typeof cfg.servers === 'string') {
+      servers = cfg.servers
+    } else if (cfg.servers !== undefined) {
+      const list: string[] = []
+      for (let i = 0; i < cfg.servers.length; i++) {
+        const s = cfg.servers[i]
+        if (s !== undefined) list.push(s)
+      }
+      servers = list
+    }
+
+    let auth: NatsAuthConfig | undefined
+    if (cfg.auth !== undefined) {
+      const a = cfg.auth
+      if (a.kind === 'none') {
+        auth = { kind: 'none' }
+      } else if (a.kind === 'token') {
+        auth = { kind: 'token', token: a.token }
+      } else if (a.kind === 'userpass') {
+        auth = { kind: 'userpass', user: a.user, pass: a.pass }
+      } else if (a.kind === 'nkey') {
+        auth = { kind: 'nkey', seed: a.seed }
+      } else if (a.kind === 'jwt') {
+        auth = { kind: 'jwt', jwt: a.jwt, seed: a.seed }
+      } else {
+        auth = { kind: 'creds', creds: a.creds }
+      }
+    }
+
+    let tls: NatsTlsConfig | undefined
+    if (cfg.tls !== undefined) {
+      const t = cfg.tls
+      if (t.mode === 'off') {
+        tls = { mode: 'off' }
+      } else if (t.mode === 'auto') {
+        tls = {
+          mode: 'auto',
+          ca: t.ca,
+          cert: t.cert,
+          key: t.key,
+          servername: t.servername,
+          verification: t.verification,
+          rejectUnauthorized: t.rejectUnauthorized,
+        }
+      } else if (t.mode === 'starttls') {
+        tls = {
+          mode: 'starttls',
+          ca: t.ca,
+          cert: t.cert,
+          key: t.key,
+          servername: t.servername,
+          verification: t.verification,
+          rejectUnauthorized: t.rejectUnauthorized,
+        }
+      } else {
+        tls = {
+          mode: 'tls-first',
+          ca: t.ca,
+          cert: t.cert,
+          key: t.key,
+          servername: t.servername,
+          verification: t.verification,
+          rejectUnauthorized: t.rejectUnauthorized,
+        }
+      }
+    }
+
     return {
-      servers: cfg.servers,
+      servers,
       name: cfg.name,
-      tls: cfg.tls,
-      auth: cfg.auth,
+      tls,
+      auth,
       reconnect: cfg.reconnect,
       maxReconnectAttempts: cfg.maxReconnectAttempts,
       reconnectTimeWaitMs: cfg.reconnectTimeWaitMs,

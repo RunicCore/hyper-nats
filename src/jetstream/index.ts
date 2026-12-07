@@ -2,16 +2,18 @@ import type { NatsConnection } from '../connection/connection.ts'
 import type { NatsMsg } from '../connection/subscription.ts'
 import {
   ERR_ABORTED,
+  ERR_DISCONNECTED,
   ERR_JETSTREAM_API,
   ERR_JETSTREAM_NOT_ENABLED,
   ERR_JETSTREAM_PULL_TERMINAL,
   ERR_JETSTREAM_TIMEOUT,
   ERR_NO_RESPONDERS,
+  NatsConnectionError,
   NatsJetStreamError,
   NatsRequestError,
   NatsTimeoutError,
 } from '../errors.ts'
-import { MsgHeaders } from '../protocol/headers.ts'
+import { decodeHeaders, MsgHeaders } from '../protocol/headers.ts'
 import { readArray, readBoolean, readNumber, readString } from '../protocol/json.ts'
 import { JsMsg, type JsMsgInfo, parseJsAckReply } from './ack.ts'
 import {
@@ -60,6 +62,8 @@ const DEFAULT_JS_TIMEOUT_MS = 5_000
 const DEFAULT_MAX_ACK_PENDING = 1_000
 const DEFAULT_PULL_EXPIRES_MS = 30_000
 const DEFAULT_PULL_BATCH = 100
+const DEFAULT_ORDERED_INACTIVE_THRESHOLD_MS = 300_000
+const MAX_ORDERED_BACKOFF_MS = 1_000
 
 function isTerminalPullStatus(status: number, desc: string): boolean {
   if (status === 404) return true
@@ -74,6 +78,28 @@ function isTerminalPullStatus(status: number, desc: string): boolean {
     }
   }
   return false
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  if (signal?.aborted === true) {
+    return Promise.reject(new NatsTimeoutError(ERR_ABORTED, 'Ordered consumer aborted'))
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new NatsTimeoutError(ERR_ABORTED, 'Ordered consumer aborted'))
+    }
+    const timer = setTimeout(() => {
+      if (signal !== undefined) {
+        signal.removeEventListener('abort', onAbort)
+      }
+      resolve()
+    }, ms)
+    if (signal !== undefined) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
 }
 
 function copyHeaders(src?: MsgHeaders): MsgHeaders {
@@ -221,7 +247,15 @@ export class StreamsApi {
     const time = readString(parsed, 'time') ?? ''
     const dataB64 = readString(parsed, 'data') ?? ''
     const data = dataB64.length > 0 ? decodeBase64(dataB64) : new Uint8Array(0)
-    const hdrs = new MsgHeaders()
+    const hdrsB64 = readString(parsed, 'hdrs')
+    let hdrs: MsgHeaders
+    if (hdrsB64 !== undefined && hdrsB64.length > 0) {
+      const hdrBytes = decodeBase64(hdrsB64)
+      const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: false })
+      hdrs = decodeHeaders(hdrBytes, 0, hdrBytes.length, decoder)
+    } else {
+      hdrs = new MsgHeaders()
+    }
     return { stream, seq, subject: subj, time, data, headers: hdrs }
   }
 
@@ -242,8 +276,24 @@ export class StreamsApi {
       req.last_by_subj !== undefined && req.seq === undefined && req.next_by_subj === undefined
         ? undefined
         : JSON.stringify(req)
-    const reply = await this.nc.request(subject, payload, { timeoutMs: this.timeoutMs })
-    return parseDirectMsg(reply)
+    try {
+      const reply = await this.nc.request(subject, payload, { timeoutMs: this.timeoutMs })
+      return parseDirectMsg(reply)
+    } catch (err) {
+      if (err instanceof NatsRequestError && err.code === ERR_NO_RESPONDERS) {
+        throw new NatsJetStreamError(
+          ERR_JETSTREAM_NOT_ENABLED,
+          503,
+          10039,
+          `Direct Get unavailable for stream "${stream}"`,
+          { cause: err },
+        )
+      }
+      if (err instanceof NatsTimeoutError && err.code !== ERR_ABORTED) {
+        throw new NatsTimeoutError(ERR_JETSTREAM_TIMEOUT, err.message, { cause: err })
+      }
+      throw err
+    }
   }
 
   async *directGetBatch(
@@ -253,20 +303,40 @@ export class StreamsApi {
   ): AsyncGenerator<DirectMsg, void, undefined> {
     const inbox = `_INBOX.${this.nc.nextNuid()}`
     const sub = this.nc.subscribe(inbox, { signal })
-    const timer = setTimeout(() => sub.unsubscribe(), this.timeoutMs)
+    let timedOut = false
+    let completed = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      sub.unsubscribe()
+    }, this.timeoutMs)
     try {
       this.nc.publish(`${this.prefix}.DIRECT.GET.${stream}`, JSON.stringify(req), {
         reply: inbox,
       })
       for await (const msg of sub) {
         const status = msg.headers?.status
+        if (status === 503) {
+          throw new NatsJetStreamError(
+            ERR_JETSTREAM_NOT_ENABLED,
+            503,
+            10039,
+            `Direct Get batch unavailable for stream "${stream}"`,
+          )
+        }
         if (status === 204 || status === 404) {
+          completed = true
           break
         }
         const direct = parseDirectMsg(msg)
         if (direct !== null) {
           yield direct
         }
+      }
+      if (timedOut && !completed) {
+        throw new NatsTimeoutError(
+          ERR_JETSTREAM_TIMEOUT,
+          `Direct Get batch on stream "${stream}" timed out after ${this.timeoutMs}ms`,
+        )
       }
     } finally {
       clearTimeout(timer)
@@ -540,18 +610,23 @@ export class PullConsumer {
       issuePull(batch, maxBytes)
       resetHeartbeat()
 
+      const baseInboxPrefix = `${baseInbox}.`
       for await (const msg of sub) {
         resetHeartbeat()
-        const pullId = msg.subject.slice(baseInbox.length + 1)
-        const bal = pulls.get(pullId)
-        if (bal === undefined || bal.closed) {
-          continue
-        }
-
         const status = msg.headers?.status
         if (status !== undefined) {
+          const pullId = msg.subject.startsWith(baseInboxPrefix)
+            ? msg.subject.slice(baseInboxPrefix.length)
+            : ''
+          const bal = pulls.get(pullId)
+          if (bal === undefined || bal.closed) {
+            continue
+          }
           const desc = msg.headers?.description ?? ''
           if (status === 100) {
+            if (opts.onHeartbeat !== undefined && msg.headers !== undefined) {
+              opts.onHeartbeat(msg.headers)
+            }
             continue
           }
           // Terminal status for this pullId: subtract unfulfilled remainder immediately
@@ -573,14 +648,37 @@ export class PullConsumer {
           continue
         }
 
-        bal.remainingMsgs = Math.max(0, bal.remainingMsgs - 1)
-        bal.remainingBytes = Math.max(0, bal.remainingBytes - msg.data.length)
+        // Data messages arrive on their original stream subject (routed by sid),
+        // fulfilled FIFO against active pull balances.
+        let activePullId: string | undefined
+        let bal: PullBalance | undefined
+        if (msg.subject.startsWith(baseInboxPrefix)) {
+          const id = msg.subject.slice(baseInboxPrefix.length)
+          const found = pulls.get(id)
+          if (found !== undefined && !found.closed) {
+            activePullId = id
+            bal = found
+          }
+        }
+        if (bal === undefined) {
+          for (const [id, candidate] of pulls) {
+            if (!candidate.closed) {
+              activePullId = id
+              bal = candidate
+              break
+            }
+          }
+        }
+        if (bal !== undefined && activePullId !== undefined) {
+          bal.remainingMsgs = Math.max(0, bal.remainingMsgs - 1)
+          bal.remainingBytes = Math.max(0, bal.remainingBytes - msg.data.length)
+          if (bal.remainingMsgs === 0) {
+            bal.closed = true
+            pulls.delete(activePullId)
+          }
+        }
         totalPendingMsgs = Math.max(0, totalPendingMsgs - 1)
         totalPendingBytes = Math.max(0, totalPendingBytes - msg.data.length)
-        if (bal.remainingMsgs === 0) {
-          bal.closed = true
-          pulls.delete(pullId)
-        }
 
         yield new JsMsg(msg, this.nc)
         maybeRefill()
@@ -619,6 +717,7 @@ export class OrderedConsumer {
 
   private async createEphemeral(lastStreamSeq: number): Promise<ConsumerInfo> {
     const basePolicy = this.opts.deliverPolicy ?? 'all'
+    const inactiveMs = this.opts.inactiveThresholdMs ?? DEFAULT_ORDERED_INACTIVE_THRESHOLD_MS
     const config: ConsumerConfig = {
       deliver_policy: lastStreamSeq > 0 ? 'by_start_sequence' : basePolicy,
       opt_start_seq: lastStreamSeq > 0 ? lastStreamSeq + 1 : this.opts.optStartSeq,
@@ -627,58 +726,159 @@ export class OrderedConsumer {
       max_deliver: 1,
       mem_storage: true,
       num_replicas: 1,
+      inactive_threshold: inactiveMs * 1_000_000,
       headers_only: this.opts.headersOnly,
       filter_subjects: this.opts.filterSubjects,
     }
     return this.consumersApi.add(this.stream, config)
   }
 
+  private deleteBestEffort(name: string | undefined): void {
+    if (name === undefined || this.nc.isClosed()) return
+    void this.consumersApi.delete(this.stream, name).catch(() => {})
+  }
+
+  private isFatalError(err: unknown): boolean {
+    if (err instanceof NatsTimeoutError && err.code === ERR_ABORTED) return true
+    if (this.nc.isClosed()) return true
+    if (err instanceof NatsJetStreamError) {
+      if (err.code === ERR_JETSTREAM_NOT_ENABLED) return true
+      if (err.status === 404 && err.code === ERR_JETSTREAM_API) return true
+    }
+    return false
+  }
+
   async *consume(opts: ConsumeOptions = {}): AsyncGenerator<JsMsg, void, undefined> {
     const maxResets = this.opts.maxResetAttempts ?? 10
     let lastStreamSeq = 0
     let resets = 0
+    let currentName: string | undefined
 
-    while (true) {
-      if (opts.signal?.aborted === true) {
-        throw new NatsTimeoutError(ERR_ABORTED, 'Ordered consumer aborted')
-      }
-      const info = await this.createEphemeral(lastStreamSeq)
-      const pull = new PullConsumer(this.nc, this.stream, info.name, this.prefix, this.timeoutMs)
-      let expectedConsumerSeq = 1
-      let needReset = false
+    try {
+      while (true) {
+        if (opts.signal?.aborted === true) {
+          throw new NatsTimeoutError(ERR_ABORTED, 'Ordered consumer aborted')
+        }
+        if (this.nc.isClosed()) {
+          throw new NatsConnectionError(ERR_DISCONNECTED, 'Connection closed while consuming')
+        }
 
-      try {
-        for await (const jsMsg of pull.consume(opts)) {
-          if (jsMsg.info.consumerSeq !== expectedConsumerSeq) {
+        const priorName = currentName
+        currentName = undefined
+        if (priorName !== undefined) {
+          this.deleteBestEffort(priorName)
+        }
+
+        const epoch = this.nc.connectEpoch
+        let info: ConsumerInfo
+        try {
+          info = await this.createEphemeral(lastStreamSeq)
+        } catch (err) {
+          if (this.isFatalError(err)) {
+            throw err
+          }
+          resets++
+          if (resets > maxResets) {
+            throw new NatsJetStreamError(
+              ERR_JETSTREAM_PULL_TERMINAL,
+              409,
+              0,
+              `Ordered consumer exceeded ${maxResets} reset attempts`,
+              { cause: err },
+            )
+          }
+          await sleepWithSignal(Math.min(MAX_ORDERED_BACKOFF_MS, 25 * resets), opts.signal)
+          continue
+        }
+
+        currentName = info.name
+        if (this.opts.onConsumerCreated !== undefined) {
+          this.opts.onConsumerCreated(info)
+        }
+
+        const pull = new PullConsumer(this.nc, this.stream, info.name, this.prefix, this.timeoutMs)
+        let expectedConsumerSeq = 1
+        let needReset = false
+
+        const loopController = new AbortController()
+        let parentAbortListener: (() => void) | undefined
+        if (opts.signal !== undefined) {
+          if (opts.signal.aborted) {
+            loopController.abort()
+          } else {
+            parentAbortListener = () => loopController.abort()
+            opts.signal.addEventListener('abort', parentAbortListener, { once: true })
+          }
+        }
+
+        try {
+          for await (const jsMsg of pull.consume({
+            ...opts,
+            signal: loopController.signal,
+            onHeartbeat: (hdrs) => {
+              if (opts.onHeartbeat !== undefined) {
+                opts.onHeartbeat(hdrs)
+              }
+              const lastConsumerStr = hdrs.get('Nats-Last-Consumer')
+              if (lastConsumerStr !== undefined) {
+                const lastConsumer = Number.parseInt(lastConsumerStr, 10)
+                const receivedConsumerSeq = expectedConsumerSeq - 1
+                if (Number.isFinite(lastConsumer) && lastConsumer > receivedConsumerSeq) {
+                  needReset = true
+                  loopController.abort()
+                }
+              }
+              if (this.nc.connectEpoch !== epoch) {
+                needReset = true
+                loopController.abort()
+              }
+            },
+          })) {
+            if (this.nc.connectEpoch !== epoch) {
+              needReset = true
+              break
+            }
+            if (jsMsg.info.consumerSeq !== expectedConsumerSeq) {
+              needReset = true
+              break
+            }
+            if (jsMsg.info.streamSeq <= lastStreamSeq) {
+              continue
+            }
+            expectedConsumerSeq++
+            lastStreamSeq = jsMsg.info.streamSeq
+            yield jsMsg
+          }
+        } catch (err) {
+          if (needReset) {
+            // Triggered intentionally via loopController.abort() on heartbeat mismatch / epoch change
+          } else if (this.isFatalError(err)) {
+            throw err
+          } else {
             needReset = true
-            break
           }
-          if (jsMsg.info.streamSeq <= lastStreamSeq) {
-            continue
+        } finally {
+          if (opts.signal !== undefined && parentAbortListener !== undefined) {
+            opts.signal.removeEventListener('abort', parentAbortListener)
           }
-          expectedConsumerSeq++
-          lastStreamSeq = jsMsg.info.streamSeq
-          yield jsMsg
         }
-      } catch (err) {
-        if (err instanceof NatsTimeoutError && err.code === ERR_ABORTED) {
-          throw err
-        }
-        needReset = true
-      }
 
-      if (!needReset) {
-        return
+        if (!needReset) {
+          return
+        }
+        resets++
+        if (resets > maxResets) {
+          throw new NatsJetStreamError(
+            ERR_JETSTREAM_PULL_TERMINAL,
+            409,
+            0,
+            `Ordered consumer exceeded ${maxResets} reset attempts`,
+          )
+        }
+        await sleepWithSignal(Math.min(MAX_ORDERED_BACKOFF_MS, 25 * resets), opts.signal)
       }
-      resets++
-      if (resets > maxResets) {
-        throw new NatsJetStreamError(
-          ERR_JETSTREAM_PULL_TERMINAL,
-          409,
-          0,
-          `Ordered consumer exceeded ${maxResets} reset attempts`,
-        )
-      }
+    } finally {
+      this.deleteBestEffort(currentName)
     }
   }
 }
@@ -687,23 +887,42 @@ export class AtomicBatchPublisher {
   private readonly nc: NatsConnection
   private readonly batchId: string
   private readonly timeoutMs: number
+  private readonly initialEpoch: number
   private seq: number
   private committed: boolean
   private discarded: boolean
 
   constructor(nc: NatsConnection, timeoutMs: number) {
+    if (!nc.isConnected()) {
+      throw new NatsConnectionError(
+        ERR_DISCONNECTED,
+        'Cannot start atomic batch while connection is disconnected',
+      )
+    }
     this.nc = nc
     this.batchId = nc.nextNuid()
     this.timeoutMs = timeoutMs
+    this.initialEpoch = nc.connectEpoch
     this.seq = 0
     this.committed = false
     this.discarded = false
+  }
+
+  private assertSameConnection(): void {
+    if (!this.nc.isConnected() || this.nc.connectEpoch !== this.initialEpoch) {
+      this.discarded = true
+      throw new NatsConnectionError(
+        ERR_DISCONNECTED,
+        'Atomic batch aborted because the connection disconnected or reconnected mid-batch',
+      )
+    }
   }
 
   add(subject: string, payload?: string | Uint8Array, headers?: MsgHeaders): void {
     if (this.committed || this.discarded) {
       throw new NatsJetStreamError(ERR_JETSTREAM_API, 400, 0, 'Atomic batch is already closed')
     }
+    this.assertSameConnection()
     this.seq++
     const hdrs = copyHeaders(headers)
     hdrs.set('Nats-Batch-Id', this.batchId)
@@ -716,6 +935,7 @@ export class AtomicBatchPublisher {
     if (this.committed || this.discarded) {
       throw new NatsJetStreamError(ERR_JETSTREAM_API, 400, 0, 'Atomic batch is already closed')
     }
+    this.assertSameConnection()
     this.committed = true
     this.seq++
     const hdrs = copyHeaders(headers)

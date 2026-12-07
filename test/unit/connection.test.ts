@@ -1,18 +1,43 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 import {
   connect,
   ERR_ABORTED,
+  ERR_CONNECT_TIMEOUT,
   ERR_NO_RESPONDERS,
   ERR_REQUEST_TIMEOUT,
   headers,
   NatsRequestError,
   NatsTimeoutError,
+  type NatsTlsConfig,
+  type NatsTransport,
+  type ParsedServerUrl,
 } from '../../src/index.ts'
 import { createSeededRandom, MockNatsServer } from './mock-nats.ts'
 
 describe('NatsConnection core pub/sub, request-reply, and drain', () => {
-  it('delivers messages over AsyncSubscription and CallbackSubscription', async () => {
+  it('sends CLIENT_VERSION matching package.json#version in CONNECT', async () => {
+    const pkgText = readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
+    const pkgObj: unknown = JSON.parse(pkgText)
+    let pkgVersion = ''
+    if (typeof pkgObj === 'object' && pkgObj !== null && 'version' in pkgObj && typeof pkgObj.version === 'string') {
+      pkgVersion = pkgObj.version
+    }
+    assert.equal(pkgVersion, '0.1.0')
+
+    const server = new MockNatsServer(100)
+    await using nc = await connect({
+      servers: ['nats://127.0.0.1:4222'],
+      transportFactory: server.createTransportFactory(),
+    })
+    assert.equal(server.connectPayloads.length, 1)
+    assert.equal(server.connectPayloads[0]?.version, pkgVersion)
+    assert.equal(nc.isConnected(), true)
+    assert.equal(nc.connectEpoch, 1)
+  })
+
+  it('delivers messages over AsyncSubscription and CallbackSubscription and honors CallbackSubscription signal', async () => {
     const server = new MockNatsServer(101)
     await using nc = await connect({
       servers: ['nats://127.0.0.1:4222'],
@@ -22,9 +47,14 @@ describe('NatsConnection core pub/sub, request-reply, and drain', () => {
 
     const sub = nc.subscribe('events.>', { max: 2 })
     const cbReceived: string[] = []
-    const cbSub = nc.subscribeCallback('events.*', (msg) => {
-      cbReceived.push(`${msg.subject}:${msg.string()}`)
-    })
+    const cbAc = new AbortController()
+    const cbSub = nc.subscribeCallback(
+      'events.*',
+      (msg) => {
+        cbReceived.push(`${msg.subject}:${msg.string()}`)
+      },
+      { signal: cbAc.signal },
+    )
 
     const hdrs = headers()
     hdrs.set('X-Origin', 'unit')
@@ -39,7 +69,13 @@ describe('NatsConnection core pub/sub, request-reply, and drain', () => {
 
     await nc.flush()
     assert.deepEqual(cbReceived, ['events.one:first', 'events.two:second'])
-    await cbSub.drain()
+
+    // Aborting CallbackSubscription signal closes and unsubscribes it cleanly
+    cbAc.abort()
+    assert.equal(cbSub.closed, true)
+    nc.publish('events.three', 'ignored')
+    await nc.flush()
+    assert.deepEqual(cbReceived, ['events.one:first', 'events.two:second'])
   })
 
   it('handles muxed request-reply, 503 No Responders, timeout, and AbortSignal', async () => {
@@ -119,7 +155,7 @@ describe('NatsConnection core pub/sub, request-reply, and drain', () => {
     assert.deepEqual(sentinelReplies, ['a', 'b'])
   })
 
-  it('performs deterministic reconnect, replays SUBs, and flushes buffered publishes', async () => {
+  it('performs deterministic reconnect without double SUB replay and isolates handshake PONG from queued flush()', async () => {
     const server = new MockNatsServer(404)
     server.connectUrls = ['nats://127.0.0.1:4223']
 
@@ -137,6 +173,7 @@ describe('NatsConnection core pub/sub, request-reply, and drain', () => {
       received.push(msg.string())
     })
     await nc.flush()
+    const initialSubsCount = server.subFrames.length
 
     // Force disconnect of active mock client and fail 1 reconnect attempt
     server.failNextConnects = 1
@@ -145,17 +182,144 @@ describe('NatsConnection core pub/sub, request-reply, and drain', () => {
     firstClient.forceDisconnect()
     await Promise.resolve()
 
-    // Publish while disconnected -> enters reconnectBuf
+    // Create a new subscription AND queue a flush() + publish while disconnected
+    const disconnectedSubReceived: string[] = []
+    nc.subscribeCallback('created.while.down', (msg) => {
+      disconnectedSubReceived.push(msg.string())
+    })
+    const queuedFlush = nc.flush(2_000)
     nc.publish('failover.topic', 'buffered-during-drop')
+    nc.publish('created.while.down', 'hello-after-up')
 
-    // Wait for reconnect and replay
-    for (let i = 0; i < 40 && received.length === 0; i++) {
+    await queuedFlush
+
+    for (let i = 0; i < 40 && (received.length === 0 || disconnectedSubReceived.length === 0); i++) {
       await new Promise((r) => setTimeout(r, 15))
     }
 
     assert.deepEqual(received, ['buffered-during-drop'])
+    assert.deepEqual(disconnectedSubReceived, ['hello-after-up'])
     assert.ok(server.connectCount >= 2)
+    assert.ok(nc.connectEpoch >= 2)
+
+    // Verify created.while.down was emitted ONCE after reconnect (not double-replayed)
+    const afterSubs = server.subFrames.slice(initialSubsCount)
+    const createdWhileDownCount = afterSubs.filter((s) => s.subject === 'created.while.down').length
+    assert.equal(createdWhileDownCount, 1)
+
     await nc.drain()
     assert.equal(nc.isClosed(), true)
+  })
+
+  it('ignores stale transport close events from failed seed 1 during connectInitial()', async () => {
+    const server = new MockNatsServer(405)
+    let delayedCloseFromSeed1: ((hadError: boolean) => void) | undefined
+    let attempt = 0
+
+    const factory = async (
+      url: ParsedServerUrl,
+      tls: NatsTlsConfig,
+      timeoutMs: number,
+    ): Promise<NatsTransport> => {
+      attempt++
+      if (attempt === 1) {
+        let onCloseFn: ((hadError: boolean) => void) | undefined
+        const fakeSeed1: NatsTransport = {
+          write: () => true,
+          cork: () => {},
+          uncork: () => {},
+          end: (cb) => cb?.(),
+          destroy: () => {
+            // Simulate delayed close event firing AFTER seed 2 has already started connecting
+            delayedCloseFromSeed1 = onCloseFn
+          },
+          onData: () => {},
+          onClose: (h) => {
+            onCloseFn = h
+          },
+          onError: () => {},
+        }
+        return fakeSeed1
+      }
+      return server.createTransportFactory()(url, tls, timeoutMs)
+    }
+
+    await using nc = await connect({
+      servers: ['nats://127.0.0.1:4221', 'nats://127.0.0.1:4222'],
+      noRandomize: true,
+      connectTimeoutMs: 40,
+      transportFactory: factory,
+    })
+
+    // Fire stale close event from seed 1 after seed 2 connected — must be ignored!
+    assert.ok(delayedCloseFromSeed1 !== undefined)
+    delayedCloseFromSeed1(true)
+    await nc.flush()
+    assert.equal(nc.isConnected(), true)
+    assert.equal(nc.getServer(), '127.0.0.1:4222')
+  })
+
+  it('enforces ERR_CONNECT_TIMEOUT (3001) on initial INFO and CONNECT PONG and inherits TLS/creds on bare connect_urls', async () => {
+    // 1. Initial INFO timeout -> 3001
+    const sInfo = new MockNatsServer(406)
+    sInfo.suppressInitialInfo = true
+    await assert.rejects(
+      () =>
+        connect({
+          servers: ['nats://127.0.0.1:4222'],
+          connectTimeoutMs: 30,
+          transportFactory: sInfo.createTransportFactory(),
+        }),
+      (err: unknown) => err instanceof NatsTimeoutError && err.code === ERR_CONNECT_TIMEOUT,
+    )
+
+    // 2. Handshake CONNECT PONG timeout -> 3001
+    const sPong = new MockNatsServer(407)
+    sPong.suppressPong = true
+    await assert.rejects(
+      () =>
+        connect({
+          servers: ['nats://127.0.0.1:4222'],
+          connectTimeoutMs: 30,
+          transportFactory: sPong.createTransportFactory(),
+        }),
+      (err: unknown) => err instanceof NatsTimeoutError && err.code === ERR_CONNECT_TIMEOUT,
+    )
+
+    // 3. Bare host:port connect_urls inherit tls:// scheme and seed credentials
+    const dialed: ParsedServerUrl[] = []
+    const sInherit = new MockNatsServer(408)
+    sInherit.connectUrls = ['127.0.0.1:4223']
+    const baseFactory = sInherit.createTransportFactory()
+
+    const nc = await connect({
+      servers: ['tls://alice:secret@127.0.0.1:4222'],
+      noRandomize: true,
+      tls: { mode: 'off' },
+      reconnectTimeWaitMs: 10,
+      reconnectJitterMs: 0,
+      transportFactory: async (url, tls, timeoutMs) => {
+        dialed.push(url)
+        return baseFactory(url, tls, timeoutMs)
+      },
+    })
+
+    const firstClient = Array.from(sInherit.clients)[0]
+    assert.ok(firstClient !== undefined)
+    firstClient.forceDisconnect()
+
+    for (let i = 0; i < 40 && dialed.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.equal(dialed.length >= 2, true)
+    const discovered = dialed[1]
+    assert.ok(discovered !== undefined)
+    assert.equal(discovered.host, '127.0.0.1')
+    assert.equal(discovered.port, 4223)
+    assert.equal(discovered.scheme, 'tls')
+    assert.equal(discovered.user, 'alice')
+    assert.equal(discovered.pass, 'secret')
+
+    await nc.drain()
   })
 })

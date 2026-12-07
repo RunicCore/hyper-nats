@@ -131,6 +131,7 @@ export class KvWatcher {
   private readonly filter: string
   private readonly opts: KvWatchOptions
   private readonly controller: AbortController
+  private abortListener: (() => void) | undefined
   private stopped: boolean
 
   constructor(
@@ -148,24 +149,31 @@ export class KvWatcher {
     this.filter = filter
     this.opts = opts
     this.controller = new AbortController()
+    this.abortListener = undefined
     this.stopped = false
 
     if (opts.signal !== undefined) {
       if (opts.signal.aborted) {
         this.stop()
       } else {
-        opts.signal.addEventListener(
-          'abort',
-          () => {
-            this.stop()
-          },
-          { once: true },
-        )
+        const onAbort = (): void => {
+          this.stop()
+        }
+        this.abortListener = onAbort
+        opts.signal.addEventListener('abort', onAbort, { once: true })
       }
     }
   }
 
+  private cleanupSignal(): void {
+    if (this.opts.signal !== undefined && this.abortListener !== undefined) {
+      this.opts.signal.removeEventListener('abort', this.abortListener)
+      this.abortListener = undefined
+    }
+  }
+
   stop(): void {
+    this.cleanupSignal()
     if (!this.stopped) {
       this.stopped = true
       this.controller.abort()
@@ -173,21 +181,32 @@ export class KvWatcher {
   }
 
   async *[Symbol.asyncIterator](): AsyncGenerator<KvEntry, void, undefined> {
+    let initialized = false
+    const fireInitialized = (): void => {
+      if (!initialized) {
+        initialized = true
+        if (this.opts.onInitialized !== undefined) {
+          this.opts.onInitialized()
+        }
+      }
+    }
+
     const ordered = this.js.orderedConsumer(this.streamName, {
       filterSubjects: [`${this.subjectPrefix}${this.filter}`],
       deliverPolicy: this.opts.includeHistory === true ? 'all' : 'last_per_subject',
       headersOnly: this.opts.metaOnly,
+      onConsumerCreated: (info) => {
+        if (info.num_pending === 0) {
+          fireInitialized()
+        }
+      },
     })
 
-    let initialized = false
     try {
       for await (const msg of ordered.consume({ signal: this.controller.signal })) {
         const entry = jsMsgToEntry(this.bucket, this.subjectPrefix, msg)
         if (!initialized && msg.info.pending === 0) {
-          initialized = true
-          if (this.opts.onInitialized !== undefined) {
-            this.opts.onInitialized()
-          }
+          fireInitialized()
         }
         if (this.opts.ignoreDeletes === true && (entry.operation === 'DEL' || entry.operation === 'PURGE')) {
           continue
@@ -197,6 +216,8 @@ export class KvWatcher {
     } catch (err) {
       if (this.stopped) return
       throw err
+    } finally {
+      this.cleanupSignal()
     }
   }
 
@@ -379,16 +400,32 @@ export class KeyValue {
 
   async history(key: string): Promise<KvEntry[]> {
     validateKvKey(key)
-    const info = await this.status()
-    if (info.state.messages === 0) return []
-    const out: KvEntry[] = []
+    const latest = await this.getRaw(key)
+    if (latest === null) {
+      throw new NatsKvError(
+        ERR_KV_NOT_FOUND,
+        `KV key "${key}" not found in bucket "${this.bucket}"`,
+      )
+    }
+    const targetSeq = latest.revision
     const subject = `${this.subjectPrefix}${key}`
-    for await (const dm of this.js.manager.streams.directGetBatch(this.streamName, {
-      seq: 1,
-      batch: Math.max(1, info.state.messages),
-    })) {
-      if (dm.subject === subject) {
-        out.push(directMsgToEntry(this.bucket, this.subjectPrefix, dm))
+    const ordered = this.js.orderedConsumer(this.streamName, {
+      filterSubjects: [subject],
+      deliverPolicy: 'all',
+    })
+    const out: KvEntry[] = []
+    const ac = new AbortController()
+    try {
+      for await (const msg of ordered.consume({ expiresMs: 2_000, signal: ac.signal })) {
+        out.push(jsMsgToEntry(this.bucket, this.subjectPrefix, msg))
+        if (msg.seq >= targetSeq) {
+          ac.abort()
+          break
+        }
+      }
+    } catch (err) {
+      if (!ac.signal.aborted) {
+        throw err
       }
     }
     if (out.length === 0) {

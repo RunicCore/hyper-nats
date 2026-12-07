@@ -2,10 +2,10 @@ import type { NatsConnection } from '../connection/connection.ts'
 import type { CallbackSubscription, NatsMsg } from '../connection/subscription.ts'
 import { MsgHeaders } from '../protocol/headers.ts'
 import {
-  validatePublishSubject,
   validateQueueGroup,
   validateSemver,
   validateServiceName,
+  validateSubscribeSubject,
 } from '../protocol/scanner.ts'
 
 export interface ServiceConfig {
@@ -81,6 +81,28 @@ interface InternalEndpoint {
   numErrors: number
   lastError: string
   processingTimeNs: number
+}
+
+function sanitizeHeaderValue(value: string): string {
+  let needsSanitize = false
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i)
+    if (c === 13 || c === 10) {
+      needsSanitize = true
+      break
+    }
+  }
+  if (!needsSanitize) return value
+  let out = ''
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i)
+    if (c === 13 || c === 10) {
+      out += ' '
+    } else {
+      out += value.charAt(i)
+    }
+  }
+  return out
 }
 
 export class ServiceGroup {
@@ -219,7 +241,7 @@ export class Service {
     handler: ServiceHandler,
     metadata?: Readonly<Record<string, string>>,
   ): void {
-    validatePublishSubject(subject)
+    validateSubscribeSubject(subject)
     if (queueGroup.length > 0) {
       validateQueueGroup(queueGroup)
     }
@@ -241,7 +263,7 @@ export class Service {
             const errMsg = err instanceof Error ? err.message : String(err)
             record.lastError = errMsg
             const hdrs = new MsgHeaders()
-            hdrs.set('Nats-Service-Error', errMsg)
+            hdrs.set('Nats-Service-Error', sanitizeHeaderValue(errMsg))
             hdrs.set('Nats-Service-Error-Code', '500')
             msg.respond(new Uint8Array(0), { headers: hdrs })
           } finally {
@@ -306,6 +328,18 @@ export class Service {
           ep.numRequests > 0 ? Math.round(ep.processingTimeNs / ep.numRequests) : 0,
         metadata: ep.metadata,
       })),
+    }
+  }
+
+  reset(): void {
+    for (let i = 0; i < this.endpoints.length; i++) {
+      const ep = this.endpoints[i]
+      if (ep !== undefined) {
+        ep.numRequests = 0
+        ep.numErrors = 0
+        ep.lastError = ''
+        ep.processingTimeNs = 0
+      }
     }
   }
 

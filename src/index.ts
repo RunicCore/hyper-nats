@@ -24,15 +24,19 @@ export {
   PREFIX_BYTE_USER,
 } from './auth/nkeys.ts'
 export {
+  isIpLiteral,
   type NatsAuthConfig,
   type NatsConnectionOptions,
   type NatsTlsConfig,
+  type NatsTlsVerification,
   type NatsTransport,
   type NatsTransportFactory,
   type ParsedServerUrl,
   parseServerInfo,
   parseServerUrl,
   type ServerInfo,
+  type TlsCheckServerIdentity,
+  validateTlsConfig,
 } from './config.ts'
 export {
   connect,

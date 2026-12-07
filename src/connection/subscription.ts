@@ -368,6 +368,7 @@ export class CallbackSubscription implements ManagedSub {
   private readonly maxPendingBytes: number
   private readonly onSlowConsumer: 'drop-newest' | 'error'
   private readonly onHandlerError: ((err: Error) => void) | undefined
+  private readonly signal: AbortSignal | undefined
   private readonly queueBuf: NatsMsg[]
   private head: number
   private pendingBytes: number
@@ -378,6 +379,7 @@ export class CallbackSubscription implements ManagedSub {
   private pumping: boolean
   private drainPromise: Promise<void> | undefined
   private drainWaiters: Array<() => void>
+  private abortListener: (() => void) | undefined
 
   constructor(
     sid: number,
@@ -396,6 +398,7 @@ export class CallbackSubscription implements ManagedSub {
     this.maxPendingBytes = opts.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES
     this.onSlowConsumer = opts.onSlowConsumer ?? 'drop-newest'
     this.onHandlerError = onHandlerError
+    this.signal = opts.signal
     this.queueBuf = []
     this.head = 0
     this.pendingBytes = 0
@@ -406,6 +409,27 @@ export class CallbackSubscription implements ManagedSub {
     this.pumping = false
     this.drainPromise = undefined
     this.drainWaiters = []
+    this.abortListener = undefined
+
+    if (this.signal !== undefined) {
+      if (this.signal.aborted) {
+        this.fail(new NatsTimeoutError(ERR_ABORTED, 'Subscription aborted'))
+      } else {
+        const onAbort = (): void => {
+          this.hooks.onUnsubscribe(this.sid)
+          this.fail(new NatsTimeoutError(ERR_ABORTED, 'Subscription aborted'))
+        }
+        this.abortListener = onAbort
+        this.signal.addEventListener('abort', onAbort, { once: true })
+      }
+    }
+  }
+
+  private cleanupAbort(): void {
+    if (this.signal !== undefined && this.abortListener !== undefined) {
+      this.signal.removeEventListener('abort', this.abortListener)
+      this.abortListener = undefined
+    }
   }
 
   get closed(): boolean {
@@ -441,6 +465,7 @@ export class CallbackSubscription implements ManagedSub {
       if (this.onSlowConsumer === 'error' && this.onHandlerError !== undefined) {
         this.hooks.onUnsubscribe(this.sid)
         this.isClosed = true
+        this.cleanupAbort()
         this.onHandlerError(
           new NatsSlowConsumerError(
             this.droppedCount,
@@ -455,6 +480,7 @@ export class CallbackSubscription implements ManagedSub {
     this.pendingBytes += msg.data.length
     if (this.maxMsgs !== undefined && this.receivedCount >= this.maxMsgs) {
       this.isClosed = true
+      this.cleanupAbort()
     }
     if (!this.pumping) {
       void this.pump()
@@ -494,6 +520,7 @@ export class CallbackSubscription implements ManagedSub {
 
   fail(err: Error): void {
     this.isClosed = true
+    this.cleanupAbort()
     if (this.onHandlerError !== undefined) {
       this.onHandlerError(err)
     }
@@ -504,6 +531,7 @@ export class CallbackSubscription implements ManagedSub {
 
   closeInternal(): void {
     this.isClosed = true
+    this.cleanupAbort()
     if (!this.pumping && this.pending === 0) {
       this.resolveDrainWaiters()
     }
@@ -517,6 +545,7 @@ export class CallbackSubscription implements ManagedSub {
       return
     }
     this.isClosed = true
+    this.cleanupAbort()
     this.hooks.onUnsubscribe(this.sid)
     if (!this.pumping && this.pending === 0) {
       this.resolveDrainWaiters()
@@ -540,6 +569,7 @@ export class CallbackSubscription implements ManagedSub {
         // Ignore flush error during teardown
       }
       this.isClosed = true
+      this.cleanupAbort()
     }
     await this.waitDrained()
   }

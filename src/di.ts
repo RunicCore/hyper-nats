@@ -2,7 +2,6 @@ import {
   describeClass,
   type DynamicModule,
   OnApplicationShutdown,
-  type Provider,
 } from '@hyperts/di'
 import { connect, type NatsConnection, type NatsConnectionOptions } from './index.ts'
 
@@ -17,7 +16,7 @@ export interface NatsModuleOptions extends NatsConnectionOptions {
 
 export interface NatsModuleAsyncOptions {
   readonly inject?: readonly (symbol | string | (abstract new (...args: never[]) => unknown))[]
-  readonly useFactory: (...args: readonly unknown[]) => NatsModuleOptions | Promise<NatsModuleOptions>
+  readonly useFactory: (...args: readonly unknown[]) => NatsConnectionOptions | Promise<NatsConnectionOptions>
   readonly drainTimeoutMs?: number
 }
 
@@ -58,7 +57,7 @@ describeClass(ManagedNatsLifecycle, {
 export class NatsModule {
   static forRoot(options: NatsModuleOptions = {}): DynamicModule {
     const drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS
-    const providers: Provider[] = [
+    const providers: readonly unknown[] = [
       {
         provide: NATS_DRAIN_TIMEOUT_MS,
         useValue: drainTimeoutMs,
@@ -78,7 +77,7 @@ export class NatsModule {
 
   static forRootAsync(options: NatsModuleAsyncOptions): DynamicModule {
     const drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS
-    const providers: Provider[] = [
+    const providers: readonly unknown[] = [
       {
         provide: NATS_DRAIN_TIMEOUT_MS,
         useValue: drainTimeoutMs,

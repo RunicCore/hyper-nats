@@ -165,7 +165,12 @@ export class JsMsg {
   async ackSync(timeoutMs = 5_000): Promise<void> {
     if (this.acked || this.msg.reply === undefined) return
     this.acked = true
-    await this.nc.request(this.msg.reply, '+ACK', { timeoutMs })
+    try {
+      await this.nc.request(this.msg.reply, '+ACK', { timeoutMs })
+    } catch (err) {
+      this.acked = false
+      throw err
+    }
   }
 
   nak(delayMs?: number): void {

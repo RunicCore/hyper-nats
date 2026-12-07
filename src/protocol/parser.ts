@@ -83,6 +83,7 @@ export class NatsParser {
   private pendingHdrLen: number
   private pendingTotalLen: number
   private pendingHasHeaders: boolean
+  private resetGeneration: number
 
   constructor(handlers: NatsParserHandlers, initialBufSize = INITIAL_BUF_SIZE) {
     this.handlers = handlers
@@ -98,6 +99,7 @@ export class NatsParser {
     this.pendingHdrLen = 0
     this.pendingTotalLen = 0
     this.pendingHasHeaders = false
+    this.resetGeneration = 0
   }
 
   setMaxPayload(maxPayload: number): void {
@@ -107,6 +109,7 @@ export class NatsParser {
   }
 
   reset(): void {
+    this.resetGeneration++
     this.readPos = 0
     this.writePos = 0
     this.state = STATE_OP_LINE
@@ -177,9 +180,11 @@ export class NatsParser {
   }
 
   feed(chunk: Uint8Array): void {
+    const gen = this.resetGeneration
     this.appendChunk(chunk)
 
     while (this.readPos < this.writePos) {
+      if (this.resetGeneration !== gen) return
       if (this.state === STATE_OP_LINE) {
         const cr = this.findCrLfInUnread()
         if (cr === -1) {
@@ -203,6 +208,7 @@ export class NatsParser {
         }
         this.readPos = cr + 2
         this.parseOpLine(lineStart, cr)
+        if (this.resetGeneration !== gen) return
       } else if (this.state === STATE_PAYLOAD) {
         const avail = this.writePos - this.readPos
         if (avail < this.pendingTotalLen) {
@@ -249,6 +255,7 @@ export class NatsParser {
         this.pendingReply = undefined
 
         this.handlers.onMsg(subject, sid, reply, data, hdrs)
+        if (this.resetGeneration !== gen) return
       } else {
         // STATE_TRAILING_CRLF fallback (should not be reached since payload checks +2)
         if (this.writePos - this.readPos < 2) break
@@ -264,6 +271,7 @@ export class NatsParser {
       }
     }
 
+    if (this.resetGeneration !== gen) return
     this.maybeCompact()
   }
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { U8x16 } from '#simd'
+import { rewriteDtsSpecifiers } from '../../scripts/fix-dts-extensions.mjs'
 import {
   decodeHeaders,
   ERR_INVALID_CONFIG,
@@ -8,6 +9,7 @@ import {
   ERR_MAX_PAYLOAD,
   ERR_PROTOCOL_OP,
   headers,
+  isIpLiteral,
   isValidKvKey,
   isValidQueueGroup,
   isValidSemver,
@@ -18,6 +20,7 @@ import {
   NatsProtocolError,
   Nuid,
   parseServerUrl,
+  validateTlsConfig,
   WireEncoder,
 } from '../../src/index.ts'
 
@@ -95,6 +98,28 @@ describe('NatsParser', () => {
     assert.deepEqual(received, ['a.b=one', 'PING', 'c.d=', 'e.f=three'])
   })
 
+  it('aborts feed() immediately when reset() is called synchronously inside a handler', () => {
+    const events: string[] = []
+    let parser: NatsParser | undefined
+    parser = new NatsParser({
+      onInfo: () => {
+        events.push('INFO')
+        parser?.reset()
+      },
+      onMsg: (subj) => events.push(`MSG:${subj}`),
+      onPing: () => events.push('PING'),
+      onPong: () => events.push('PONG'),
+      onOk: () => {},
+      onErr: () => {},
+    })
+
+    const wire = new TextEncoder().encode(
+      'INFO {"server_id":"S1","version":"2.11.0","max_payload":1048576}\r\nPING\r\nMSG dead.sock 1 2\r\nhi\r\n',
+    )
+    parser.feed(wire)
+    assert.deepEqual(events, ['INFO'])
+  })
+
   it('rejects oversized control line, payload cap violation, and missing trailing CRLF', () => {
     const noop = {
       onInfo: () => {},
@@ -143,6 +168,34 @@ describe('MsgHeaders & WireEncoder', () => {
     assert.deepEqual(decoded.values('x-tag'), ['alpha', 'beta'])
   })
 
+  it('rejects CR/LF injection in status description, invalid status codes, and marks wire header errors fatal', () => {
+    assert.throws(
+      () => headers(200, 'OK\r\nX-Injected: yes'),
+      (err: unknown) => err instanceof NatsProtocolError && err.code === ERR_INVALID_SYNTAX,
+    )
+    assert.throws(
+      () => headers(99, 'Too Low'),
+      (err: unknown) => err instanceof NatsProtocolError && err.code === ERR_INVALID_SYNTAX,
+    )
+    assert.throws(
+      () => headers(1000, 'Too High'),
+      (err: unknown) => err instanceof NatsProtocolError && err.code === ERR_INVALID_SYNTAX,
+    )
+    const mutable = headers(200, 'OK')
+    mutable.description = 'Bad\nLine'
+    assert.throws(
+      () => mutable.encodeToString(),
+      (err: unknown) => err instanceof NatsProtocolError && err.code === ERR_INVALID_SYNTAX,
+    )
+
+    const badWire = new TextEncoder().encode('NATS/1.0\r\nBad Key: val\r\n\r\n')
+    assert.throws(
+      () => decodeHeaders(badWire, 0, badWire.length, new TextDecoder()),
+      (err: unknown) =>
+        err instanceof NatsProtocolError && err.code === ERR_INVALID_SYNTAX && err.fatal === true,
+    )
+  })
+
   it('encodes PUB and HPUB with exact UTF-8 byte lengths', () => {
     const enc = new WireEncoder(16)
     const payload = enc.encodeUtf8('xin chào 🚀')
@@ -154,10 +207,26 @@ describe('MsgHeaders & WireEncoder', () => {
     h.set('K', 'V')
     const hpub = enc.encodeHpub('greet', h, payload)
     assert.equal(hpub.wirePayloadBytes, h.encode().length + payload.length)
+
+    // Payloads larger than initial scratch buffer must preserve the control line prefix
+    const bigEnc = new WireEncoder()
+    const bigPayload = new Uint8Array(65_536)
+    bigPayload.fill(65)
+    const bigPub = bigEnc.encodePub('obj.chunk', bigPayload, '_INBOX.big')
+    const prefixStr = new TextDecoder().decode(bigPub.subarray(0, 32))
+    assert.equal(prefixStr, 'PUB obj.chunk _INBOX.big 65536\r\n')
+    assert.equal(bigPub[32], 65)
+    assert.equal(bigPub[bigPub.length - 2], 13)
+    assert.equal(bigPub[bigPub.length - 1], 10)
+
+    const bigHpubEnc = new WireEncoder()
+    const bigHpub = bigHpubEnc.encodeHpub('obj.hchunk', h, bigPayload, '_INBOX.hbig')
+    const hPrefix = new TextDecoder().decode(bigHpub.frame.subarray(0, 38))
+    assert.ok(hPrefix.startsWith('HPUB obj.hchunk _INBOX.hbig '))
   })
 })
 
-describe('Unified Scanners, Server URL Scanner & NUID', () => {
+describe('Unified Scanners, Server URL Scanner, TLS Validation, NUID & DTS Rewriter', () => {
   it('validates subjects, queue groups, KV keys, service names, and semver', () => {
     assert.equal(isValidSubject('orders.created', false), true)
     assert.equal(isValidSubject('orders.*', false), false)
@@ -181,6 +250,34 @@ describe('Unified Scanners, Server URL Scanner & NUID', () => {
     assert.equal(isValidSemver('1.2.3-rc.1+build.42'), true)
     assert.equal(isValidSemver('01.2.3'), false)
     assert.equal(isValidSemver('1.2'), false)
+  })
+
+  it('detects IP literals and rejects conflicting TLS verification configs', () => {
+    assert.equal(isIpLiteral('127.0.0.1'), true)
+    assert.equal(isIpLiteral('10.0.0.255'), true)
+    assert.equal(isIpLiteral('::1'), true)
+    assert.equal(isIpLiteral('fe80::1'), true)
+    assert.equal(isIpLiteral('localhost'), false)
+    assert.equal(isIpLiteral('nats.example.com'), false)
+    assert.equal(isIpLiteral('999.0.0.1'), false)
+
+    assert.throws(
+      () => validateTlsConfig({ mode: 'tls-first', verification: 'full', rejectUnauthorized: false }),
+      (err: unknown) => err instanceof NatsConnectionError && err.code === ERR_INVALID_CONFIG,
+    )
+    assert.throws(
+      () => validateTlsConfig({ mode: 'starttls', verification: 'insecure', rejectUnauthorized: true }),
+      (err: unknown) => err instanceof NatsConnectionError && err.code === ERR_INVALID_CONFIG,
+    )
+    assert.throws(
+      () =>
+        validateTlsConfig({
+          mode: 'auto',
+          verification: 'ca',
+          checkServerIdentity: () => undefined,
+        }),
+      (err: unknown) => err instanceof NatsConnectionError && err.code === ERR_INVALID_CONFIG,
+    )
   })
 
   it('parses server URLs including IPv6, tls://, and credentials', () => {
@@ -211,14 +308,48 @@ describe('Unified Scanners, Server URL Scanner & NUID', () => {
     )
   })
 
-  it('generates unique 22-character base36 NUIDs', () => {
+  it('generates unique 22-character unbiased Base62 NUIDs', () => {
     const nuid = new Nuid()
     const seen = new Set<string>()
-    for (let i = 0; i < 10_000; i++) {
+    let hasLower = false
+    for (let i = 0; i < 2_000; i++) {
       const id = nuid.next()
       assert.equal(id.length, 22)
       assert.equal(seen.has(id), false)
+      for (let j = 0; j < id.length; j++) {
+        const c = id.charCodeAt(j)
+        const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        assert.equal(ok, true)
+        if (c >= 97 && c <= 122) hasLower = true
+      }
       seen.add(id)
     }
+    assert.equal(hasLower, true)
+  })
+
+  it('rewrites relative .ts specifiers in .d.ts via character scanner without touching comments or literals', () => {
+    const input = [
+      "// import { X } from './commented.ts'",
+      "/* export * from '../block.ts' */",
+      "import type { Foo } from './foo.ts';",
+      'export { Bar } from "../bar/baz.ts";',
+      "export type Dyn = import('./dyn.ts').Thing;",
+      "import './side.ts';",
+      "export type KeepDts = import('./types.d.ts').Ok;",
+      "export declare const example = './not-an-import.ts';",
+    ].join('\n')
+
+    const expected = [
+      "// import { X } from './commented.ts'",
+      "/* export * from '../block.ts' */",
+      "import type { Foo } from './foo.js';",
+      'export { Bar } from "../bar/baz.js";',
+      "export type Dyn = import('./dyn.js').Thing;",
+      "import './side.js';",
+      "export type KeepDts = import('./types.d.ts').Ok;",
+      "export declare const example = './not-an-import.ts';",
+    ].join('\n')
+
+    assert.equal(rewriteDtsSpecifiers(input), expected)
   })
 })

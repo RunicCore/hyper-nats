@@ -1,6 +1,13 @@
 import { connect as netConnect, type Socket } from '#net'
 import { connect as tlsConnect, type TLSSocket } from '#tls'
-import type { NatsTlsConfig, NatsTransport, ParsedServerUrl } from '../config.ts'
+import {
+  isIpLiteral,
+  type NatsTlsConfig,
+  type NatsTransport,
+  type ParsedServerUrl,
+  type TlsCheckServerIdentity,
+  validateTlsConfig,
+} from '../config.ts'
 import {
   ERR_CONNECT_FAILED,
   ERR_CONNECT_TIMEOUT,
@@ -9,10 +16,59 @@ import {
   NatsTimeoutError,
 } from '../errors.ts'
 
-type ActiveSocket = Socket | TLSSocket
+const DEFAULT_TLS_UPGRADE_TIMEOUT_MS = 10_000
+
+interface ResolvedTlsOptions {
+  readonly ca: string | undefined
+  readonly cert: string | undefined
+  readonly key: string | undefined
+  readonly servername: string | undefined
+  readonly rejectUnauthorized: boolean
+  readonly checkServerIdentity: TlsCheckServerIdentity | undefined
+}
+
+function resolveTlsOptions(
+  tlsConfig: Exclude<NatsTlsConfig, { readonly mode: 'off' }>,
+  host: string,
+): ResolvedTlsOptions {
+  validateTlsConfig(tlsConfig)
+  const verification = tlsConfig.verification
+  let rejectUnauthorized: boolean
+  if (verification === 'insecure') {
+    rejectUnauthorized = false
+  } else if (verification === 'full' || verification === 'ca') {
+    rejectUnauthorized = true
+  } else {
+    rejectUnauthorized = tlsConfig.rejectUnauthorized ?? true
+  }
+
+  let checkServerIdentity: TlsCheckServerIdentity | undefined
+  if (verification === 'ca') {
+    checkServerIdentity = () => undefined
+  } else {
+    checkServerIdentity = tlsConfig.checkServerIdentity
+  }
+
+  const servername =
+    tlsConfig.servername !== undefined
+      ? tlsConfig.servername
+      : isIpLiteral(host)
+        ? undefined
+        : host
+
+  return {
+    ca: tlsConfig.ca,
+    cert: tlsConfig.cert,
+    key: tlsConfig.key,
+    servername,
+    rejectUnauthorized,
+    checkServerIdentity,
+  }
+}
 
 export class TcpTlsTransport implements NatsTransport {
-  private socket: ActiveSocket
+  private tcpSocket: Socket | undefined
+  private tlsSocket: TLSSocket | undefined
   private readonly encoder: InstanceType<typeof TextEncoder>
   private dataHandler: ((chunk: Uint8Array) => void) | undefined
   private closeHandler: ((hadError: boolean) => void) | undefined
@@ -21,8 +77,9 @@ export class TcpTlsTransport implements NatsTransport {
   private boundClose: ((hadError: boolean) => void) | undefined
   private boundError: ((err: Error) => void) | undefined
 
-  constructor(socket: ActiveSocket) {
-    this.socket = socket
+  constructor(tcpSocket: Socket | undefined, tlsSocket?: TLSSocket | undefined) {
+    this.tcpSocket = tcpSocket
+    this.tlsSocket = tlsSocket
     this.encoder = new TextEncoder()
     this.dataHandler = undefined
     this.closeHandler = undefined
@@ -30,10 +87,10 @@ export class TcpTlsTransport implements NatsTransport {
     this.boundData = undefined
     this.boundClose = undefined
     this.boundError = undefined
-    this.attachListeners(socket)
+    this.attachListeners()
   }
 
-  private attachListeners(sock: ActiveSocket): void {
+  private attachListeners(): void {
     const onData = (chunk: Uint8Array | string): void => {
       if (this.dataHandler === undefined) return
       if (chunk instanceof Uint8Array) {
@@ -49,57 +106,99 @@ export class TcpTlsTransport implements NatsTransport {
     }
     const onError = (err: Error): void => {
       if (this.errorHandler !== undefined) {
+        if (this.tlsSocket !== undefined && !(err instanceof NatsConnectionError)) {
+          const msg = err.message
+          if (
+            msg.includes('SSL') ||
+            msg.includes('TLS') ||
+            msg.includes('tlsv') ||
+            msg.includes('certificate')
+          ) {
+            this.errorHandler(new NatsConnectionError(ERR_TLS, msg, { cause: err }))
+            return
+          }
+        }
         this.errorHandler(err)
       }
     }
     this.boundData = onData
     this.boundClose = onClose
     this.boundError = onError
-    sock.on('data', onData)
-    sock.on('close', onClose)
-    sock.on('error', onError)
+    if (this.tlsSocket !== undefined) {
+      this.tlsSocket.on('data', onData)
+      this.tlsSocket.on('close', onClose)
+      this.tlsSocket.on('error', onError)
+    } else if (this.tcpSocket !== undefined) {
+      this.tcpSocket.on('data', onData)
+      this.tcpSocket.on('close', onClose)
+      this.tcpSocket.on('error', onError)
+    }
   }
 
-  private detachListeners(sock: ActiveSocket): void {
-    if (this.boundData !== undefined) {
-      sock.removeListener('data', this.boundData)
-      this.boundData = undefined
-    }
-    if (this.boundClose !== undefined) {
-      sock.removeListener('close', this.boundClose)
-      this.boundClose = undefined
-    }
-    if (this.boundError !== undefined) {
-      sock.removeListener('error', this.boundError)
-      this.boundError = undefined
+  private detachListeners(): void {
+    const onData = this.boundData
+    const onClose = this.boundClose
+    const onError = this.boundError
+    this.boundData = undefined
+    this.boundClose = undefined
+    this.boundError = undefined
+    if (this.tlsSocket !== undefined) {
+      if (onData !== undefined) this.tlsSocket.removeListener('data', onData)
+      if (onClose !== undefined) this.tlsSocket.removeListener('close', onClose)
+      if (onError !== undefined) this.tlsSocket.removeListener('error', onError)
+    } else if (this.tcpSocket !== undefined) {
+      if (onData !== undefined) this.tcpSocket.removeListener('data', onData)
+      if (onClose !== undefined) this.tcpSocket.removeListener('close', onClose)
+      if (onError !== undefined) this.tcpSocket.removeListener('error', onError)
     }
   }
 
   write(chunk: Uint8Array, cb?: (err?: Error | null) => void): boolean {
-    if (cb !== undefined) {
-      return this.socket.write(chunk, cb)
+    if (this.tlsSocket !== undefined) {
+      return cb !== undefined ? this.tlsSocket.write(chunk, cb) : this.tlsSocket.write(chunk)
     }
-    return this.socket.write(chunk)
+    if (this.tcpSocket !== undefined) {
+      return cb !== undefined ? this.tcpSocket.write(chunk, cb) : this.tcpSocket.write(chunk)
+    }
+    return false
   }
 
   cork(): void {
-    this.socket.cork()
+    if (this.tlsSocket !== undefined) {
+      this.tlsSocket.cork()
+    } else if (this.tcpSocket !== undefined) {
+      this.tcpSocket.cork()
+    }
   }
 
   uncork(): void {
-    this.socket.uncork()
+    if (this.tlsSocket !== undefined) {
+      this.tlsSocket.uncork()
+    } else if (this.tcpSocket !== undefined) {
+      this.tcpSocket.uncork()
+    }
   }
 
   end(cb?: () => void): void {
-    if (cb !== undefined) {
-      this.socket.end(cb)
-    } else {
-      this.socket.end()
+    if (this.tlsSocket !== undefined) {
+      if (cb !== undefined) this.tlsSocket.end(cb)
+      else this.tlsSocket.end()
+    } else if (this.tcpSocket !== undefined) {
+      if (cb !== undefined) this.tcpSocket.end(cb)
+      else this.tcpSocket.end()
     }
   }
 
   destroy(err?: Error): void {
-    this.socket.destroy(err)
+    this.detachListeners()
+    this.dataHandler = undefined
+    this.closeHandler = undefined
+    this.errorHandler = undefined
+    if (this.tlsSocket !== undefined) {
+      this.tlsSocket.destroy(err)
+    } else if (this.tcpSocket !== undefined) {
+      this.tcpSocket.destroy(err)
+    }
   }
 
   onData(handler: (chunk: Uint8Array) => void): void {
@@ -114,34 +213,73 @@ export class TcpTlsTransport implements NatsTransport {
     this.errorHandler = handler
   }
 
-  upgradeTls(tlsConfig: NatsTlsConfig, host: string): Promise<void> {
+  upgradeTls(
+    tlsConfig: NatsTlsConfig,
+    host: string,
+    connectTimeoutMs = DEFAULT_TLS_UPGRADE_TIMEOUT_MS,
+  ): Promise<void> {
     if (tlsConfig.mode === 'off') {
       return Promise.reject(
         new NatsConnectionError(ERR_TLS, 'TLS upgrade requested while TLS mode is "off"'),
       )
     }
-    const rawSocket = this.socket
+    let resolved: ResolvedTlsOptions
+    try {
+      resolved = resolveTlsOptions(tlsConfig, host)
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    }
+
+    const rawSocket = this.tcpSocket
+    if (rawSocket === undefined) {
+      return Promise.reject(
+        new NatsConnectionError(ERR_TLS, 'TLS upgrade requested on an already-TLS or closed socket'),
+      )
+    }
     rawSocket.pause()
-    this.detachListeners(rawSocket)
+    this.detachListeners()
 
     return new Promise<void>((resolve, reject) => {
       let settled = false
       const tlsSock = tlsConnect({
         socket: rawSocket,
-        ca: tlsConfig.ca,
-        cert: tlsConfig.cert,
-        key: tlsConfig.key,
-        servername: tlsConfig.servername ?? host,
-        rejectUnauthorized: tlsConfig.rejectUnauthorized ?? true,
+        ca: resolved.ca,
+        cert: resolved.cert,
+        key: resolved.key,
+        servername: resolved.servername,
+        rejectUnauthorized: resolved.rejectUnauthorized,
+        ...(resolved.checkServerIdentity !== undefined
+          ? { checkServerIdentity: resolved.checkServerIdentity }
+          : {}),
       })
+
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        tlsSock.removeListener('secureConnect', onSecure)
+        tlsSock.removeListener('error', onErr)
+        tlsSock.removeListener('close', onEarlyClose)
+      }
+
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        tlsSock.destroy()
+        reject(
+          new NatsTimeoutError(
+            ERR_CONNECT_TIMEOUT,
+            `TLS upgrade handshake with ${host} timed out after ${connectTimeoutMs}ms`,
+          ),
+        )
+      }, connectTimeoutMs)
 
       const onSecure = (): void => {
         if (settled) return
         settled = true
-        tlsSock.removeListener('error', onErr)
-        tlsSock.removeListener('close', onEarlyClose)
-        this.socket = tlsSock
-        this.attachListeners(tlsSock)
+        cleanup()
+        this.tcpSocket = undefined
+        this.tlsSocket = tlsSock
+        this.attachListeners()
         tlsSock.resume()
         resolve()
       }
@@ -149,8 +287,7 @@ export class TcpTlsTransport implements NatsTransport {
       const onErr = (err: Error): void => {
         if (settled) return
         settled = true
-        tlsSock.removeListener('secureConnect', onSecure)
-        tlsSock.removeListener('close', onEarlyClose)
+        cleanup()
         tlsSock.destroy()
         reject(new NatsConnectionError(ERR_TLS, `TLS handshake failed: ${err.message}`, { cause: err }))
       }
@@ -158,8 +295,7 @@ export class TcpTlsTransport implements NatsTransport {
       const onEarlyClose = (): void => {
         if (settled) return
         settled = true
-        tlsSock.removeListener('secureConnect', onSecure)
-        tlsSock.removeListener('error', onErr)
+        cleanup()
         reject(new NatsConnectionError(ERR_TLS, 'Socket closed during TLS handshake'))
       }
 
@@ -176,21 +312,32 @@ export function createDefaultTransport(
   connectTimeoutMs: number,
 ): Promise<NatsTransport> {
   if (tlsConfig.mode === 'tls-first') {
+    let resolved: ResolvedTlsOptions
+    try {
+      resolved = resolveTlsOptions(tlsConfig, url.host)
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    }
+
     return new Promise<NatsTransport>((resolve, reject) => {
       let settled = false
       const sock = tlsConnect({
         host: url.host,
         port: url.port,
-        ca: tlsConfig.ca,
-        cert: tlsConfig.cert,
-        key: tlsConfig.key,
-        servername: tlsConfig.servername ?? url.host,
-        rejectUnauthorized: tlsConfig.rejectUnauthorized ?? true,
+        ca: resolved.ca,
+        cert: resolved.cert,
+        key: resolved.key,
+        servername: resolved.servername,
+        rejectUnauthorized: resolved.rejectUnauthorized,
+        ...(resolved.checkServerIdentity !== undefined
+          ? { checkServerIdentity: resolved.checkServerIdentity }
+          : {}),
       })
 
       const timer = setTimeout(() => {
         if (settled) return
         settled = true
+        cleanup()
         sock.destroy()
         reject(
           new NatsTimeoutError(
@@ -212,7 +359,7 @@ export function createDefaultTransport(
         settled = true
         cleanup()
         sock.setNoDelay(true)
-        resolve(new TcpTlsTransport(sock))
+        resolve(new TcpTlsTransport(undefined, sock))
       }
 
       const onErr = (err: Error): void => {
@@ -254,6 +401,7 @@ export function createDefaultTransport(
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
+      cleanup()
       sock.destroy()
       reject(
         new NatsTimeoutError(
