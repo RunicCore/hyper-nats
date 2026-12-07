@@ -10,7 +10,7 @@
 - **Pay only for what you reach:** Core (`.`), `./jetstream`, `./kv`, `./obj`, and `./services` import zero symbols from optional peer packages. Optional integrations live strictly under `./realms`, `./di`, and `./schema` as optional `peerDependencies`.
 - **No ad-hoc regexes for structured syntax:** Wire lines, `NATS/1.0` headers, subjects, queue groups, KV keys, service names, server URLs, and `.creds` blocks use character-by-character scanners.
 - **Day-1 hot path:** Zero-copy in-place control-line and `NATS/1.0` header parsing (owned `buf.slice()` only for delivered `Msg.data` payloads), synchronous frame dispatch inside `onSocketData` (zero per-message Promises on buffered chunks), strict framing-vs-application error separation, `closing`/`draining` race guards, and `AbortSignal` racing with `{ once: true }` cleanup.
-- **Host imports:** Import host capabilities only via package `#` subpaths (`#net`, `#tls`, `#crypto`, `#buffer`), never directly from `node:*` in shared files.
+- **Host imports:** Import host capabilities only via package `#` subpaths (`#net`, `#tls`, `#crypto`, `#buffer`, `#simd`), never directly from `node:*` in shared files.
 
 ## Commands
 
