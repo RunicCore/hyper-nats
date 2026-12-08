@@ -6,3 +6,4 @@ dist/
 .desktop-worker/
 AGENTS.local.md
 .DS_Store
+docs/
