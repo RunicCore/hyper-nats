@@ -191,18 +191,18 @@ await app.close()
 
 ## Benchmarks
 
-Measured head-to-head against `@nats-io/{transport-node,jetstream,kv}` (`3.5.0`) on the same live Docker NATS `2.12` JetStream container (`nats:2.12-alpine -js`, Apple Silicon macOS, Node.js `v24.21.0`, HyperTS `--release`, machine load `{3.59, 2.91, 2.39}`):
+Measured head-to-head against `@nats-io/{transport-node,jetstream,kv}` (`3.5.0`) on the same live Docker NATS `2.12` JetStream container (`nats:2.12-alpine -js`, Apple Silicon macOS, Node.js `v24.21.0`, HyperTS `--release`, machine load `{2.59, 2.77, 2.62}` → `{3.11, 2.87, 2.66}`):
 
 | Workload | `@nats-io/*` `3.5.0` (Node 24) | `hyper-nats` (Node 24) | `hyper-nats` (HyperTS Native `--release`) |
 | --- | ---: | ---: | ---: |
-| **Core PUB/SUB (64B, 10,000 ops)** | **25.5 ms** *(391,877 ops/s)* | 38.6 ms *(259,346 ops/s)* | 48.6 ms *(205,588 ops/s)* |
-| **Core 100-msg Batch (64B, 10,000 ops)** | **44.5 ms** *(224,918 ops/s)* | 57.6 ms *(173,722 ops/s)* | 60.1 ms *(166,338 ops/s)* |
-| **Core Request/Reply (64B, 2,000 ops)** | 825.6 ms *(2,422 ops/s)* | 661.9 ms *(3,022 ops/s, **1.25x**)* | **653.0 ms** *(3,063 ops/s, **1.26x**)* |
-| **JetStream Publish (64B, 1,000 ops)** | 239.3 ms *(4,179 ops/s)* | 180.1 ms *(5,554 ops/s, **1.33x**)* | **168.2 ms** *(5,944 ops/s, **1.42x**)* |
-| **KV Put (64B, 500 ops)** | 111.6 ms *(4,480 ops/s)* | 121.6 ms *(4,111 ops/s)* | **83.2 ms** *(6,013 ops/s, **1.34x**)* |
-| **KV Get (64B, 500 ops)** | 100.3 ms *(4,983 ops/s)* | 118.0 ms *(4,239 ops/s)* | **84.6 ms** *(5,911 ops/s, **1.19x**)* |
-| **Total wall time** (`/usr/bin/time -p`) | 1.45 s | **1.28 s** *(**1.13x**)* | 1.48 s |
-| **Total client CPU (user + sys)** | 0.38 s + 0.09 s = **0.47 s** | 0.33 s + 0.12 s = **0.45 s** | **0.08 s + 0.11 s = 0.19 s** *(**4.75x** less user CPU, **2.47x** less total CPU than `@nats-io/*`)* |
+| **Core PUB/SUB (64B, 10,000 ops)** | 23.1 ms *(432,739 ops/s)* | **20.8 ms** *(480,451 ops/s, **1.11x**)* | 21.9 ms *(456,061 ops/s, **1.05x**)* |
+| **Core 100-msg Batch (64B, 10,000 ops)** | 39.8 ms *(251,496 ops/s)* | **32.2 ms** *(310,877 ops/s, **1.24x**)* | 32.6 ms *(306,671 ops/s, **1.22x**)* |
+| **Core Request/Reply (64B, 2,000 ops)** | 699.6 ms *(2,859 ops/s)* | 666.8 ms *(2,999 ops/s, **1.05x**)* | **651.9 ms** *(3,068 ops/s, **1.07x**)* |
+| **JetStream Publish (64B, 1,000 ops)** | **163.5 ms** *(6,115 ops/s)* | 168.6 ms *(5,933 ops/s)* | 164.1 ms *(6,094 ops/s)* |
+| **KV Put (64B, 500 ops)** | **80.9 ms** *(6,179 ops/s)* | 84.8 ms *(5,894 ops/s)* | 85.9 ms *(5,819 ops/s)* |
+| **KV Get (64B, 500 ops)** | **82.2 ms** *(6,081 ops/s)* | 89.6 ms *(5,580 ops/s)* | 84.7 ms *(5,900 ops/s)* |
+| **Total wall time** (`/usr/bin/time -p`) | 1.20 s | **1.15 s** *(**1.04x**)* | 1.59 s |
+| **Total client CPU (user + sys)** | 0.32 s + 0.08 s = **0.40 s** | 0.30 s + 0.07 s = **0.37 s** | **0.06 s + 0.06 s = 0.12 s** *(**5.3x** less user CPU, **3.3x** less total CPU than `@nats-io/*`)* |
 
 Benchmark scripts under `bench/`:
 - `bench/bench.ts` — shared strict-TS benchmark runner (`runBenchmarks(url, label)`)

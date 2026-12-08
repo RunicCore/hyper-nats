@@ -104,20 +104,108 @@ export class WireEncoder {
     return this.scratch.slice(0, end)
   }
 
-  encodePub(subject: string, payload: Uint8Array, reply?: string): Uint8Array {
-    const ctrl =
-      reply !== undefined && reply.length > 0
-        ? `PUB ${subject} ${reply} ${payload.length}\r\n`
-        : `PUB ${subject} ${payload.length}\r\n`
-    const ctrlEnd = this.writeUtf8At(0, ctrl)
-    const total = ctrlEnd + payload.length + 2
-    this.ensureScratch(total, ctrlEnd)
-    if (payload.length > 0) {
-      this.scratch.set(payload, ctrlEnd)
+  private writeAsciiAt(offset: number, text: string): number {
+    const len = text.length
+    this.ensureScratch(offset + len, offset)
+    for (let i = 0; i < len; i++) {
+      this.scratch[offset + i] = text.charCodeAt(i) & 0x7f
     }
-    this.scratch[ctrlEnd + payload.length] = CR
-    this.scratch[ctrlEnd + payload.length + 1] = LF
-    return this.scratch.slice(0, total)
+    return offset + len
+  }
+
+  private writeNonNegIntAt(offset: number, n: number): number {
+    this.ensureScratch(offset + 12, offset)
+    if (n === 0) {
+      this.scratch[offset] = 48
+      return offset + 1
+    }
+    let val = n
+    let digits = 0
+    while (val > 0) {
+      digits++
+      val = Math.floor(val / 10)
+    }
+    let pos = offset + digits
+    val = n
+    while (val > 0) {
+      pos--
+      this.scratch[pos] = 48 + (val % 10)
+      val = Math.floor(val / 10)
+    }
+    return offset + digits
+  }
+
+  encodePubView(subject: string, payload: Uint8Array, reply?: string): Uint8Array {
+    // PUB <subject> [reply] <len>\r\n<payload>\r\n
+    const estHeader = 8 + subject.length + (reply !== undefined ? reply.length + 1 : 0) + 12
+    this.ensureScratch(estHeader + payload.length + 2, 0)
+    let pos = 0
+    this.scratch[pos++] = 80 // 'P'
+    this.scratch[pos++] = 85 // 'U'
+    this.scratch[pos++] = 66 // 'B'
+    this.scratch[pos++] = 32 // ' '
+    pos = this.writeAsciiAt(pos, subject)
+    this.scratch[pos++] = 32
+    if (reply !== undefined && reply.length > 0) {
+      pos = this.writeAsciiAt(pos, reply)
+      this.scratch[pos++] = 32
+    }
+    pos = this.writeNonNegIntAt(pos, payload.length)
+    this.scratch[pos++] = CR
+    this.scratch[pos++] = LF
+    const total = pos + payload.length + 2
+    this.ensureScratch(total, pos)
+    if (payload.length > 0) {
+      this.scratch.set(payload, pos)
+    }
+    this.scratch[pos + payload.length] = CR
+    this.scratch[pos + payload.length + 1] = LF
+    return this.scratch.subarray(0, total)
+  }
+
+  encodePub(subject: string, payload: Uint8Array, reply?: string): Uint8Array {
+    return this.encodePubView(subject, payload, reply).slice()
+  }
+
+  encodeHpubView(
+    subject: string,
+    hdrs: MsgHeaders,
+    payload: Uint8Array,
+    reply?: string,
+  ): { readonly frame: Uint8Array; readonly wirePayloadBytes: number } {
+    const hdrBytes = hdrs.encode(this.textEncoder)
+    const totalLen = hdrBytes.length + payload.length
+    const estHeader = 9 + subject.length + (reply !== undefined ? reply.length + 1 : 0) + 24
+    this.ensureScratch(estHeader + totalLen + 2, 0)
+    let pos = 0
+    this.scratch[pos++] = 72 // 'H'
+    this.scratch[pos++] = 80 // 'P'
+    this.scratch[pos++] = 85 // 'U'
+    this.scratch[pos++] = 66 // 'B'
+    this.scratch[pos++] = 32 // ' '
+    pos = this.writeAsciiAt(pos, subject)
+    this.scratch[pos++] = 32
+    if (reply !== undefined && reply.length > 0) {
+      pos = this.writeAsciiAt(pos, reply)
+      this.scratch[pos++] = 32
+    }
+    pos = this.writeNonNegIntAt(pos, hdrBytes.length)
+    this.scratch[pos++] = 32
+    pos = this.writeNonNegIntAt(pos, totalLen)
+    this.scratch[pos++] = CR
+    this.scratch[pos++] = LF
+    const total = pos + totalLen + 2
+    this.ensureScratch(total, pos)
+    this.scratch.set(hdrBytes, pos)
+    if (payload.length > 0) {
+      this.scratch.set(payload, pos + hdrBytes.length)
+    }
+    this.scratch[pos + totalLen] = CR
+    this.scratch[pos + totalLen + 1] = LF
+    return {
+      frame: this.scratch.subarray(0, total),
+      wirePayloadBytes: totalLen,
+    }
   }
 
   encodeHpub(
@@ -126,24 +214,10 @@ export class WireEncoder {
     payload: Uint8Array,
     reply?: string,
   ): { readonly frame: Uint8Array; readonly wirePayloadBytes: number } {
-    const hdrBytes = hdrs.encode(this.textEncoder)
-    const totalLen = hdrBytes.length + payload.length
-    const ctrl =
-      reply !== undefined && reply.length > 0
-        ? `HPUB ${subject} ${reply} ${hdrBytes.length} ${totalLen}\r\n`
-        : `HPUB ${subject} ${hdrBytes.length} ${totalLen}\r\n`
-    const ctrlEnd = this.writeUtf8At(0, ctrl)
-    const total = ctrlEnd + totalLen + 2
-    this.ensureScratch(total, ctrlEnd)
-    this.scratch.set(hdrBytes, ctrlEnd)
-    if (payload.length > 0) {
-      this.scratch.set(payload, ctrlEnd + hdrBytes.length)
-    }
-    this.scratch[ctrlEnd + totalLen] = CR
-    this.scratch[ctrlEnd + totalLen + 1] = LF
+    const view = this.encodeHpubView(subject, hdrs, payload, reply)
     return {
-      frame: this.scratch.slice(0, total),
-      wirePayloadBytes: totalLen,
+      frame: view.frame.slice(),
+      wirePayloadBytes: view.wirePayloadBytes,
     }
   }
 }
