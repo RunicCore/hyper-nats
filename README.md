@@ -191,22 +191,24 @@ await app.close()
 
 ## Benchmarks
 
-Measured on a live Docker NATS `2.12` JetStream container (`nats:2.12-alpine -js`, Apple Silicon macOS, Node.js `v24.21.0`, HyperTS `--release`):
+Measured head-to-head against `@nats-io/{transport-node,jetstream,kv}` (`3.5.0`) on the same live Docker NATS `2.12` JetStream container (`nats:2.12-alpine -js`, Apple Silicon macOS, Node.js `v24.21.0`, HyperTS `--release`, machine load `{3.59, 2.91, 2.39}`):
 
-| Workload | `hyper-nats` (Node 24) | `hyper-nats` (HyperTS Native `--release`) |
-| --- | ---: | ---: |
-| **Core PUB/SUB (64B, 10,000 ops)** | 303.8 ms *(32,921 ops/s)* | **134.6 ms** *(74,290 ops/s, **2.26x**)* |
-| **Core 100-msg Batch (64B, 10,000 ops)** | **284.4 ms** *(35,167 ops/s)* | 289.9 ms *(34,489 ops/s)* |
-| **Core Request/Reply (64B, 2,000 ops)** | **5,506.4 ms** *(363 ops/s)* | 5,869.9 ms *(341 ops/s)* |
-| **JetStream Publish (64B, 1,000 ops)** | **955.1 ms** *(1,047 ops/s)* | 3,819.1 ms *(262 ops/s)* |
-| **KV Put (64B, 500 ops)** | **361.5 ms** *(1,383 ops/s)* | 1,333.4 ms *(375 ops/s)* |
-| **KV Get (64B, 500 ops)** | **352.8 ms** *(1,417 ops/s)* | 1,155.6 ms *(433 ops/s)* |
+| Workload | `@nats-io/*` `3.5.0` (Node 24) | `hyper-nats` (Node 24) | `hyper-nats` (HyperTS Native `--release`) |
+| --- | ---: | ---: | ---: |
+| **Core PUB/SUB (64B, 10,000 ops)** | **25.5 ms** *(391,877 ops/s)* | 38.6 ms *(259,346 ops/s)* | 48.6 ms *(205,588 ops/s)* |
+| **Core 100-msg Batch (64B, 10,000 ops)** | **44.5 ms** *(224,918 ops/s)* | 57.6 ms *(173,722 ops/s)* | 60.1 ms *(166,338 ops/s)* |
+| **Core Request/Reply (64B, 2,000 ops)** | 825.6 ms *(2,422 ops/s)* | 661.9 ms *(3,022 ops/s, **1.25x**)* | **653.0 ms** *(3,063 ops/s, **1.26x**)* |
+| **JetStream Publish (64B, 1,000 ops)** | 239.3 ms *(4,179 ops/s)* | 180.1 ms *(5,554 ops/s, **1.33x**)* | **168.2 ms** *(5,944 ops/s, **1.42x**)* |
+| **KV Put (64B, 500 ops)** | 111.6 ms *(4,480 ops/s)* | 121.6 ms *(4,111 ops/s)* | **83.2 ms** *(6,013 ops/s, **1.34x**)* |
+| **KV Get (64B, 500 ops)** | 100.3 ms *(4,983 ops/s)* | 118.0 ms *(4,239 ops/s)* | **84.6 ms** *(5,911 ops/s, **1.19x**)* |
+| **Total wall time** (`/usr/bin/time -p`) | 1.45 s | **1.28 s** *(**1.13x**)* | 1.48 s |
+| **Total client CPU (user + sys)** | 0.38 s + 0.09 s = **0.47 s** | 0.33 s + 0.12 s = **0.45 s** | **0.08 s + 0.11 s = 0.19 s** *(**4.75x** less user CPU, **2.47x** less total CPU than `@nats-io/*`)* |
 
 Benchmark scripts under `bench/`:
 - `bench/bench.ts` — shared strict-TS benchmark runner (`runBenchmarks(url, label)`)
 - `bench/bench-node.ts` — Node.js 24 entrypoint (`NATS_URL=nats://127.0.0.1:14222 node bench/bench-node.ts`)
 - `bench/bench-native.ts` — HyperTS native binary entrypoint
-- `bench/bench-nats-core.mjs` — `@nats-io/nats-core` baseline on identical core workloads for head-to-head comparison
+- `bench/bench-nats-core.mjs` — `@nats-io/transport-node` baseline on identical core workloads for head-to-head comparison
 
 Start a local JetStream server (`docker run --rm -p 14222:4222 nats:2.12-alpine -js`) and run:
 
