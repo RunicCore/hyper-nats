@@ -322,4 +322,57 @@ describe('NatsConnection core pub/sub, request-reply, and drain', () => {
 
     await nc.drain()
   })
+
+  it('coalesces synchronous publish bursts into batched transport writes and isolates pooled receive slabs', async () => {
+    const server = new MockNatsServer(409)
+    const baseFactory = server.createTransportFactory()
+    let writeCalls = 0
+
+    const nc = await connect({
+      servers: ['nats://127.0.0.1:4222'],
+      transportFactory: async (url, tls, timeoutMs) => {
+        const inner = await baseFactory(url, tls, timeoutMs)
+        const up = inner.upgradeTls
+        return {
+          write(chunk, cb) {
+            writeCalls++
+            return inner.write(chunk, cb)
+          },
+          cork: () => inner.cork(),
+          uncork: () => inner.uncork(),
+          end: (cb) => inner.end(cb),
+          destroy: (err) => inner.destroy(err),
+          onData: (h) => inner.onData(h),
+          onClose: (h) => inner.onClose(h),
+          onError: (h) => inner.onError(h),
+          ...(up !== undefined ? { upgradeTls: (t, h, ms) => up.call(inner, t, h, ms) } : {}),
+        }
+      },
+    })
+
+    const sub = nc.subscribe('burst.topic', { max: 50 })
+    await nc.flush()
+    writeCalls = 0
+
+    for (let i = 0; i < 50; i++) {
+      nc.publish('burst.topic', `msg-${i}`)
+    }
+    await nc.flush()
+    // 50 publishes + PING must coalesce into a single transport.write() call
+    assert.equal(writeCalls, 1)
+
+    const msgs: Uint8Array[] = []
+    for await (const m of sub) {
+      msgs.push(m.data)
+    }
+    assert.equal(msgs.length, 50)
+    // Mutating one message's data buffer must not affect sibling messages sharing the receive slab
+    const first = msgs[0]
+    const second = msgs[1]
+    assert.ok(first !== undefined && second !== undefined)
+    first[0] = 0
+    assert.equal(new TextDecoder().decode(second), 'msg-1')
+
+    await nc.drain()
+  })
 })

@@ -62,6 +62,7 @@ const DEFAULT_RECONNECT_WAIT_MS = 2_000
 const DEFAULT_RECONNECT_JITTER_MS = 100
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 10
 const DEFAULT_MAX_RECONNECT_BUF_BYTES = 8_388_608 // 8 MiB
+const OUT_BUF_FLUSH_THRESHOLD = 65_536
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000
 
 export type NatsStatusEvent =
@@ -179,6 +180,15 @@ export class NatsConnection {
   private handshakePongResolve: (() => void) | undefined
   private handshakePongReject: ((err: Error) => void) | undefined
   private handshakeErrReject: ((err: Error) => void) | undefined
+  private readonly outBuf: Uint8Array
+  private outLen: number
+  private flushScheduled: boolean
+  private readonly emptyBytes: Uint8Array
+  private readonly msgResponder: (
+    subject: string,
+    payload?: string | Uint8Array,
+    opts?: PublishOptions,
+  ) => void
 
   private constructor(opts: NatsConnectionOptions) {
     if (opts.tls !== undefined) {
@@ -229,6 +239,14 @@ export class NatsConnection {
     this.handshakePongResolve = undefined
     this.handshakePongReject = undefined
     this.handshakeErrReject = undefined
+    this.outBuf = new Uint8Array(OUT_BUF_FLUSH_THRESHOLD)
+    this.outLen = 0
+    this.flushScheduled = false
+    this.emptyBytes = new Uint8Array(0)
+    this.msgResponder = (s, p, o) => {
+      this.publish(s, p, o)
+      this.flushOutBuf()
+    }
 
     this.parser = new NatsParser({
       onInfo: (jsonText) => this.handleInfo(jsonText),
@@ -607,30 +625,59 @@ export class NatsConnection {
     }
   }
 
-  private sendFrame(frame: Uint8Array): void {
+  private flushOutBuf(): void {
+    this.flushScheduled = false
+    if (this.outLen === 0) return
+    const transport = this.transport
+    if (!this.connected || transport === undefined) {
+      this.outLen = 0
+      return
+    }
+    const chunk = this.outBuf.slice(0, this.outLen)
+    this.outLen = 0
+    transport.write(chunk)
+  }
+
+  private enqueueFrame(view: Uint8Array, immediate = false): void {
     if (this.closed) {
       throw new NatsConnectionError(ERR_DRAINING_OR_CLOSED, 'Connection is closed')
     }
     const transport = this.transport
     if (this.connected && transport !== undefined) {
-      try {
-        transport.cork()
-        transport.write(frame)
-      } finally {
-        transport.uncork()
+      const len = view.length
+      if (len === 0) return
+      if (len >= this.outBuf.length) {
+        this.flushOutBuf()
+        transport.write(view.slice())
+        return
+      }
+      if (this.outLen + len > this.outBuf.length) {
+        this.flushOutBuf()
+      }
+      this.outBuf.set(view, this.outLen)
+      this.outLen += len
+      if (immediate || this.outLen >= this.outBuf.length) {
+        this.flushOutBuf()
+      } else if (!this.flushScheduled) {
+        this.flushScheduled = true
+        queueMicrotask(() => this.flushOutBuf())
       }
       return
     }
     // Buffer during reconnect
     const maxBuf = this.opts.maxReconnectBufBytes ?? DEFAULT_MAX_RECONNECT_BUF_BYTES
-    if (this.reconnectBufBytes + frame.length > maxBuf) {
+    if (this.reconnectBufBytes + view.length > maxBuf) {
       throw new NatsConnectionError(
         ERR_RECONNECT_BUF_FULL,
         `Reconnect buffer limit (${maxBuf} bytes) exceeded`,
       )
     }
-    this.reconnectBuf.push(frame)
-    this.reconnectBufBytes += frame.length
+    this.reconnectBuf.push(view.slice())
+    this.reconnectBufBytes += view.length
+  }
+
+  private sendFrame(frame: Uint8Array): void {
+    this.enqueueFrame(frame, false)
   }
 
   private rejectHandshake(err: Error): void {
@@ -749,9 +796,7 @@ export class NatsConnection {
   ): void {
     const sub = this.subs.get(sid)
     if (sub === undefined) return
-    const msg = new NatsMsg(subject, sid, reply, data, hdrs, this.decoder, (s, p, o) => {
-      this.publish(s, p, o)
-    })
+    const msg = new NatsMsg(subject, sid, reply, data, hdrs, this.decoder, this.msgResponder)
     sub.deliver(msg)
     if (sub.closed) {
       this.subs.delete(sid)
@@ -761,8 +806,11 @@ export class NatsConnection {
   private handlePing(): void {
     const transport = this.transport
     if (transport !== undefined && !this.closed) {
-      const pong = this.encoder.encodePong()
-      transport.write(pong)
+      if (this.connected) {
+        this.enqueueFrame(this.encoder.encodePong(), true)
+      } else {
+        transport.write(this.encoder.encodePong())
+      }
     }
   }
 
@@ -831,6 +879,8 @@ export class NatsConnection {
   private handleTransportDisconnect(reason: Error): void {
     const wasConnected = this.connected
     this.connected = false
+    this.outLen = 0
+    this.flushScheduled = false
     this.stopPingTimer()
     this.parser.reset()
 
@@ -926,6 +976,8 @@ export class NatsConnection {
     if (this.closed) return
     this.closed = true
     this.connected = false
+    this.outLen = 0
+    this.flushScheduled = false
     this.stopPingTimer()
     this.clearSecrets()
 
@@ -1011,7 +1063,7 @@ export class NatsConnection {
     }
     const bytes =
       payload === undefined
-        ? new Uint8Array(0)
+        ? this.emptyBytes
         : typeof payload === 'string'
           ? this.encoder.encodeUtf8(payload)
           : payload
@@ -1019,7 +1071,7 @@ export class NatsConnection {
     const maxPayload = this.serverInfo?.max_payload ?? 1_048_576
     const hdrs = opts?.headers
     if (hdrs !== undefined && (hdrs.size > 0 || hdrs.status !== undefined)) {
-      const encoded = this.encoder.encodeHpub(subject, hdrs, bytes, reply)
+      const encoded = this.encoder.encodeHpubView(subject, hdrs, bytes, reply)
       if (encoded.wirePayloadBytes > maxPayload) {
         throw new NatsProtocolError(
           ERR_MAX_PAYLOAD,
@@ -1027,7 +1079,7 @@ export class NatsConnection {
           false,
         )
       }
-      this.sendFrame(encoded.frame)
+      this.enqueueFrame(encoded.frame, false)
       return
     }
 
@@ -1038,8 +1090,8 @@ export class NatsConnection {
         false,
       )
     }
-    const frame = this.encoder.encodePub(subject, bytes, reply)
-    this.sendFrame(frame)
+    const frame = this.encoder.encodePubView(subject, bytes, reply)
+    this.enqueueFrame(frame, false)
   }
 
   private createSubHooks(): InternalSubHooks {
@@ -1214,6 +1266,7 @@ export class NatsConnection {
 
       try {
         this.publish(subject, payload, { reply: replyInbox, headers: opts.headers })
+        this.flushOutBuf()
       } catch (err) {
         if (this.pendingRequests.delete(token)) {
           clearTimeout(timer)
@@ -1326,7 +1379,7 @@ export class NatsConnection {
       }
       this.pendingPongs.push(entry)
       try {
-        this.sendFrame(this.encoder.encodePing())
+        this.enqueueFrame(this.encoder.encodePing(), true)
       } catch (err) {
         const idx = this.pendingPongs.indexOf(entry)
         if (idx !== -1) {

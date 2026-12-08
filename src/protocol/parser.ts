@@ -7,6 +7,9 @@ const DEFAULT_MAX_PAYLOAD = 1_048_576 + 65_536
 const SHRINK_THRESHOLD = 65_536
 const COMPACT_TAIL_THRESHOLD = 16_384
 const INITIAL_BUF_SIZE = 16_384
+const PAYLOAD_SLAB_SIZE = 16_384
+const PAYLOAD_SLAB_MAX_ITEM = 4_096
+const SUBJECT_CACHE_MAX_LEN = 256
 
 const CR = 13
 const LF = 10
@@ -85,6 +88,14 @@ export class NatsParser {
   private pendingHasHeaders: boolean
   private resetGeneration: number
 
+  // Pooled receive copy slab and 1-slot MRU subject cache
+  private slab: Uint8Array
+  private slabOffset: number
+  private readonly emptyBytes: Uint8Array
+  private readonly lastSubjectBuf: Uint8Array
+  private lastSubjectLen: number
+  private lastSubjectStr: string
+
   constructor(handlers: NatsParserHandlers, initialBufSize = INITIAL_BUF_SIZE) {
     this.handlers = handlers
     this.decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: false })
@@ -100,6 +111,50 @@ export class NatsParser {
     this.pendingTotalLen = 0
     this.pendingHasHeaders = false
     this.resetGeneration = 0
+    this.slab = new Uint8Array(PAYLOAD_SLAB_SIZE)
+    this.slabOffset = 0
+    this.emptyBytes = new Uint8Array(0)
+    this.lastSubjectBuf = new Uint8Array(SUBJECT_CACHE_MAX_LEN)
+    this.lastSubjectLen = 0
+    this.lastSubjectStr = ''
+  }
+
+  private copyPayload(start: number, end: number): Uint8Array {
+    const len = end - start
+    if (len === 0) return this.emptyBytes
+    if (len <= PAYLOAD_SLAB_MAX_ITEM) {
+      if (this.slabOffset + len > this.slab.length) {
+        this.slab = new Uint8Array(PAYLOAD_SLAB_SIZE)
+        this.slabOffset = 0
+      }
+      const outStart = this.slabOffset
+      const outEnd = outStart + len
+      this.slab.set(this.buf.subarray(start, end), outStart)
+      this.slabOffset = outEnd
+      return this.slab.subarray(outStart, outEnd)
+    }
+    return this.buf.slice(start, end)
+  }
+
+  private decodeSubject(start: number, end: number): string {
+    const len = end - start
+    if (len === this.lastSubjectLen && len > 0) {
+      let same = true
+      for (let i = 0; i < len; i++) {
+        if (this.buf[start + i] !== this.lastSubjectBuf[i]) {
+          same = false
+          break
+        }
+      }
+      if (same) return this.lastSubjectStr
+    }
+    const decoded = this.decoder.decode(this.buf.subarray(start, end))
+    if (len > 0 && len <= SUBJECT_CACHE_MAX_LEN) {
+      this.lastSubjectBuf.set(this.buf.subarray(start, end), 0)
+      this.lastSubjectLen = len
+      this.lastSubjectStr = decoded
+    }
+    return decoded
   }
 
   setMaxPayload(maxPayload: number): void {
@@ -246,7 +301,7 @@ export class NatsParser {
           bodyStart = payloadStart + this.pendingHdrLen
         }
         const bodyLen = payloadEnd - bodyStart
-        const data = bodyLen === 0 ? new Uint8Array(0) : this.buf.slice(bodyStart, payloadEnd)
+        const data = this.copyPayload(bodyStart, payloadEnd)
 
         const subject = this.pendingSubject
         const sid = this.pendingSid
@@ -393,9 +448,9 @@ export class NatsParser {
           true,
         )
       }
-      this.pendingSubject = decodeAscii(this.buf, t0s, t0e)
+      this.pendingSubject = this.decodeSubject(t0s, t0e)
       this.pendingSid = sid
-      this.pendingReply = count === 4 ? decodeAscii(this.buf, t2s, t2e) : undefined
+      this.pendingReply = count === 4 ? this.decoder.decode(this.buf.subarray(t2s, t2e)) : undefined
       this.pendingHdrLen = 0
       this.pendingTotalLen = totalLen
       this.pendingHasHeaders = false
@@ -420,9 +475,9 @@ export class NatsParser {
         true,
       )
     }
-    this.pendingSubject = decodeAscii(this.buf, t0s, t0e)
+    this.pendingSubject = this.decodeSubject(t0s, t0e)
     this.pendingSid = sid
-    this.pendingReply = count === 5 ? decodeAscii(this.buf, t2s, t2e) : undefined
+    this.pendingReply = count === 5 ? this.decoder.decode(this.buf.subarray(t2s, t2e)) : undefined
     this.pendingHdrLen = hdrLen
     this.pendingTotalLen = totalLen
     this.pendingHasHeaders = true
