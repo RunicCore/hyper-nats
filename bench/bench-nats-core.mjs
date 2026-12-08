@@ -1,4 +1,4 @@
-import { connect } from '@nats-io/nats-core'
+import { connect } from '@nats-io/transport-node'
 
 const url = process.env.NATS_URL ?? 'nats://127.0.0.1:14222'
 const label = '@nats-io/nats-core (Node 24)'
